@@ -1,0 +1,190 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: >
+  Nordvik Fastigheter AB - webbstacken. IAM-roll och instance profile for
+  webbservrarna, CloudWatch-agentens konfiguration och log groups samt bastion.
+  Sjalva webbservrarna startas av Auto Scaling-gruppen i nordvik-skala.
+
+Parameters:
+  Prefix:
+    Type: String
+    Default: nordvik
+  KeyName:
+    Type: AWS::EC2::KeyPair::KeyName
+    Default: aws_webserver
+  LatestAmiId:
+    Type: AWS::SSM::Parameter::Value<AWS::EC2::Image::Id>
+    Default: /aws/service/ami-amazon-linux-latest/al2023-ami-kernel-default-x86_64
+  LogRetentionDays:
+    Type: Number
+    Default: 30
+    AllowedValues: [7, 14, 30, 60, 90]
+    Description: Hur lange serverloggarna sparas i CloudWatch Logs
+
+Resources:
+  # ================= Webbserverns roll: exakt det servrarna behover =================
+  WebRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub "${Prefix}-web-role"
+      Description: Webbservrarna lasar sina hemligheter, skriver och laser backup utan att kunna radera, skickar matvarden och loggar
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal: { Service: ec2.amazonaws.com }
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/CloudWatchAgentServerPolicy   # matvarden, loggar och agentens konfiguration
+      Policies:
+        - PolicyName: LasHemligheter
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action: secretsmanager:GetSecretValue
+                Resource:
+                  - !ImportValue { "Fn::Sub": "${Prefix}-DbSecretArn" }
+                  - !ImportValue { "Fn::Sub": "${Prefix}-WpSaltSecretArn" }
+                  - !ImportValue { "Fn::Sub": "${Prefix}-WpAdminSecretArn" }
+        - PolicyName: BackupLasOchSkrivInteRadera
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Sid: SkrivOchLasBackup
+                Effect: Allow
+                Action: [s3:PutObject, s3:GetObject]
+                Resource:
+                  - !Sub ["${B}/db/*", { B: !ImportValue { "Fn::Sub": "${Prefix}-BackupBucketArn" } }]
+                  - !Sub ["${B}/files/*", { B: !ImportValue { "Fn::Sub": "${Prefix}-BackupBucketArn" } }]
+              - Sid: ListaBackup                # aws s3 sync jamfor med det som redan finns
+                Effect: Allow
+                Action: s3:ListBucket
+                Resource: !ImportValue { "Fn::Sub": "${Prefix}-BackupBucketArn" }
+                Condition:
+                  StringLike: { "s3:prefix": ["db/*", "files/*", "db/", "files/"] }
+              - Sid: AldrigRadera                # uttryckligt nej, galler aven om nagon lagger till mer
+                Effect: Deny
+                Action:
+                  - s3:DeleteObject
+                  - s3:DeleteObjectVersion
+                  - s3:PutLifecycleConfiguration
+                  - s3:PutBucketVersioning
+                  - s3:PutBucketPolicy
+                  - s3:DeleteBucket
+                Resource:
+                  - !ImportValue { "Fn::Sub": "${Prefix}-BackupBucketArn" }
+                  - !Sub ["${B}/*", { B: !ImportValue { "Fn::Sub": "${Prefix}-BackupBucketArn" } }]
+        - PolicyName: ValjBackupServer           # bara en server i gruppen tar backup
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action: autoscaling:DescribeAutoScalingGroups
+                Resource: "*"                   # API:et stoder inte resursbegransning
+        - PolicyName: SignaleraKlar
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action: cloudformation:SignalResource
+                Resource: !Sub "arn:aws:cloudformation:${AWS::Region}:${AWS::AccountId}:stack/${Prefix}-skala/*"
+
+  WebInstanceProfile:
+    Type: AWS::IAM::InstanceProfile
+    Properties:
+      InstanceProfileName: !Sub "${Prefix}-web-profile"
+      Roles: [!Ref WebRole]
+
+  # ================= CloudWatch-agenten =================
+  # Ligger har sa att konfigurationen och log groups finns innan forsta servern startar.
+  AgentConfig:
+    Type: AWS::SSM::Parameter
+    Properties:
+      Name: !Sub "AmazonCloudWatch-${Prefix}"
+      Type: String
+      Description: CloudWatch-agentens konfiguration for Nordviks webbservrar
+      Value: !Sub |
+        {
+          "agent": { "metrics_collection_interval": 60, "run_as_user": "root" },
+          "metrics": {
+            "namespace": "CWAgent",
+            "append_dimensions": {
+              "AutoScalingGroupName": "${!aws:AutoScalingGroupName}",
+              "InstanceId": "${!aws:InstanceId}"
+            },
+            "aggregation_dimensions": [["AutoScalingGroupName"]],
+            "metrics_collected": {
+              "mem":  { "measurement": ["mem_used_percent"] },
+              "disk": { "measurement": ["used_percent"], "resources": ["/"], "drop_device": true }
+            }
+          },
+          "logs": {
+            "logs_collected": {
+              "files": {
+                "collect_list": [
+                  { "file_path": "/var/log/httpd/access_log",      "log_group_name": "${AccessLogGroup}",    "log_stream_name": "{instance_id}" },
+                  { "file_path": "/var/log/httpd/error_log",       "log_group_name": "${ErrorLogGroup}",     "log_stream_name": "{instance_id}" },
+                  { "file_path": "/var/log/cloud-init-output.log", "log_group_name": "${CloudInitLogGroup}", "log_stream_name": "{instance_id}" },
+                  { "file_path": "/var/log/nordvik-backup.log",    "log_group_name": "${BackupLogGroup}",    "log_stream_name": "{instance_id}" },
+                  { "file_path": "/var/log/secure",                "log_group_name": "${SecureLogGroup}",    "log_stream_name": "{instance_id}" }
+                ]
+              }
+            }
+          }
+        }
+
+  AccessLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties: { LogGroupName: !Sub "/${Prefix}/httpd/access", RetentionInDays: !Ref LogRetentionDays }
+  ErrorLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties: { LogGroupName: !Sub "/${Prefix}/httpd/error", RetentionInDays: !Ref LogRetentionDays }
+  CloudInitLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties: { LogGroupName: !Sub "/${Prefix}/cloud-init", RetentionInDays: !Ref LogRetentionDays }
+  BackupLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties: { LogGroupName: !Sub "/${Prefix}/backup", RetentionInDays: !Ref LogRetentionDays }
+  SecureLogGroup:                             # SSH-inloggningar, vem som loggat in och nar
+    Type: AWS::Logs::LogGroup
+    Properties: { LogGroupName: !Sub "/${Prefix}/secure", RetentionInDays: !Ref LogRetentionDays }
+
+  # ================= Bastion, enda vagen in med SSH =================
+  # Ingen IAM-roll: bastion ska bara vidarebefordra SSH och behover inga AWS-rattigheter.
+  Bastion:
+    Type: AWS::EC2::Instance
+    Properties:
+      ImageId: !Ref LatestAmiId
+      InstanceType: t3.micro
+      KeyName: !Ref KeyName
+      SubnetId: !ImportValue { "Fn::Sub": "${Prefix}-PublicSubnetAId" }
+      SecurityGroupIds: [!ImportValue { "Fn::Sub": "${Prefix}-BastionSgId" }]
+      MetadataOptions: { HttpTokens: required }
+      Tags: [{ Key: Name, Value: !Sub "${Prefix}-bastion" }]
+
+Outputs:
+  WebRoleArn:
+    Value: !GetAtt WebRole.Arn
+    Export: { Name: !Sub "${Prefix}-WebRoleArn" }
+  WebInstanceProfileArn:
+    Value: !GetAtt WebInstanceProfile.Arn
+    Export: { Name: !Sub "${Prefix}-WebInstanceProfileArn" }
+  BastionPublicIp:
+    Value: !GetAtt Bastion.PublicIp
+  BastionInstanceId:
+    Value: !Ref Bastion
+  AgentConfigParameter:
+    Value: !Ref AgentConfig
+    Export: { Name: !Sub "${Prefix}-AgentConfigParameter" }
+  AccessLogGroupName:
+    Value: !Ref AccessLogGroup
+    Export: { Name: !Sub "${Prefix}-AccessLogGroup" }
+  ErrorLogGroupName:
+    Value: !Ref ErrorLogGroup
+    Export: { Name: !Sub "${Prefix}-ErrorLogGroup" }
+  BackupLogGroupName:
+    Value: !Ref BackupLogGroup
+    Export: { Name: !Sub "${Prefix}-BackupLogGroup" }
+  SecureLogGroupName:
+    Value: !Ref SecureLogGroup
+    Export: { Name: !Sub "${Prefix}-SecureLogGroup" }
