@@ -11,10 +11,11 @@ Parameters:
   Environment:
     Type: String
     Default: prod
-    AllowedValues: [test, prod]
+    AllowedValues: [test, free, prod]
     Description: >
-      prod = Nordviks krav, Multi-AZ och 30 dagars automatisk backup.
-      test = Single-AZ och 1 dag, for konton med Free plan.
+      prod = Nordviks drift, Multi-AZ och 30 dagars automatisk RDS-backup.
+      free = Multi-AZ och 1 dag, for konton med Free plan (30 dagar finns i S3).
+      test = Single-AZ och 1 dag.
   DbInstanceClass:
     Type: String
     Default: db.t4g.micro
@@ -32,6 +33,7 @@ Parameters:
 
 Conditions:
   IsProd: !Equals [!Ref Environment, prod]
+  IsMultiAz: !Not [!Equals [!Ref Environment, test]]
 
 Resources:
   # ================= Hemligheter, genererade av AWS och aldrig i koden =================
@@ -97,7 +99,7 @@ Resources:
       MaxAllocatedStorage: !Ref DbMaxStorageGb
       StorageType: gp3
       StorageEncrypted: true
-      MultiAZ: !If [IsProd, true, false]      # en standby i den andra zonen tar over om en zon faller
+      MultiAZ: !If [IsMultiAz, true, false]   # en standby i den andra zonen tar over om en zon faller
       PubliclyAccessible: false               # ingen publik adress, aldrig natbar fran internet
       DBName: wordpress
       MasterUsername: !Sub "{{resolve:secretsmanager:${DbSecret}:SecretString:username}}"
@@ -105,7 +107,7 @@ Resources:
       DBSubnetGroupName: !Ref DbSubnetGroup
       VPCSecurityGroups:
         - !ImportValue { "Fn::Sub": "${Prefix}-DbSgId" }
-      BackupRetentionPeriod: !If [IsProd, 30, 1]
+      BackupRetentionPeriod: !If [IsProd, 30, 1]   # Free plan tillater 1 dag, 30 dagar ligger i S3
       PreferredBackupWindow: "01:00-01:30"    # UTC, fore den egna dumpen till S3
       PreferredMaintenanceWindow: "sun:02:00-sun:02:30"
       AutoMinorVersionUpgrade: true
