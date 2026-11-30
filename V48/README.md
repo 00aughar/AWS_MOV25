@@ -4,7 +4,7 @@
 
 **August Hartwig**
 **MOV25**
-**x/x**
+**30/11**
 
 Sedan v47 startar och avslutar en Auto Scaling-grupp Novatrix webbservrar själv. Det gör lösningen skalbar, men också svårare att se: en server som byts ut tar sina loggar med sig, och health checken säger bara att servrarna svarar, inte hur de mår. Den här veckan får lösningen central monitorering i CloudWatch av CPU, minne, disk och loggar, med larm som skickas med e-post. Allt är kod i en ny stack, `novatrix-overvakning`. En liten del körs dessutom serverless, en Lambda-funktion som kontrollerar sajten utifrån, och den är första steget i en cloud native-strategi för Novatrix.
 
@@ -195,7 +195,7 @@ Monitored Metric:
 - Unit:                                not specified
 ```
 
-Dashboard visar att CPU användning skalar upp, instanser skalar upp från 2 till 4, nya log streams syns.
+Dashboarden visar att CPU-användningen ökar, instanser skalar upp från 2 till 4, nya log streams syns.
 
 ![alt text](<dashboard lasttest.png>)
 
