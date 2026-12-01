@@ -107,7 +107,7 @@ Bevisen i varje delmoment kommer från `bash V49/verifiera.sh`, som skriver ut m
 
 ## Delmoment 1, Compute
 
-**Best practice:** inga servrar konfigureras för hand. Launch templaten `nordvik-web-lt` beskriver varje server, och user data installerar allt vid start:
+**Best practice:** inga servrar konfigureras för hand. Launch templaten `nordvik-web-lt` (skapad i nordvik-skala.yaml) beskriver varje server, och user data installerar allt vid start:
 
 1. Apache, PHP, MariaDB-klienten, EFS-verktygen, CloudWatch-agenten, cron och rsyslog
 2. CloudWatch-agenten startas med konfigurationen från Parameter Store
@@ -372,7 +372,7 @@ srcAddr            dstPort   forsok
 Tabellen visar två saker:
 
 - **Skanningar från internet stoppas.** Under en enda timme försökte okända adresser nå portalen på telnet (23), SIP (5060), PPTP (1723), 443 och andra portar. Allt nekades, eftersom NACL:en och säkerhetsgrupperna bara släpper in port 80 till ALB:n och SSH från `AdminCidr`.
-- **Begränsningen av utgående trafik syns.** Adresser i VPC:t (10.20.x.x), bland annat bastion (10.20.1.98) och webbservrarna, försöker nå tidsservrar på internet (NTP, port 123). Säkerhetsgrupperna tillåter bara 443 och 80 ut, så försöken nekas. Klockan går ändå rätt, eftersom Amazon Time Sync på 169.254.169.123 är länklokal och inte filtreras. Utan flow logs hade det här varit osynligt.
+- **Begränsningen av utgående trafik syns.** Adresser i VPC:t (10.20.x.x), bland annat bastion (10.20.1.98) och webbservrarna, försöker nå tidsservrar på internet (NTP, port 123). Säkerhetsgrupperna tillåter bara 443 och 80 ut, så försöken nekas.
 
 **Bevis:**
 
@@ -1048,7 +1048,7 @@ Två av de fyra servrarna finns inte längre, men deras loggar går fortfarande 
 
 **Dashboarden `nordvik-drift`** efter alla tester (senaste timmen):
 
-![Dashboard nordvik-drift](<Dashboard.png>)
+![alt text](Dashboard.png)
 
 Alla tio larm står i OK. Testerna syns i graferna:
 - **Friska och sjuka servrar:** två dippar i friska servrar och två toppar i sjuka, kring 12:17 och 12:28. Det är zontestet, när servern i zon a togs bort och när gruppen sedan bytte ut en server för att sprida sig över båda zonerna igen.
@@ -1187,7 +1187,7 @@ Se tabellen i Delmoment 3. Varje lager skyddar även om ett annat fallerar. Om e
 
 # Kända begränsningar
 
-- Prenumerationen på larmen måste bekräftas efter varje ny byggning, eftersom topicet skapas på nytt.
+- Prenumerationen på larmen måste bekräftas efter varje ny byggning.
 - Larmet `nordvik-backup` står i ALARM från bygget tills första backupen är gjord. `backup-nu.sh` löser det direkt.
 - Access-loggen visar lastbalanserarens IP-adress och inte hyresgästens, eftersom Apache inte loggar `X-Forwarded-For`.
 - Filspegeln i S3 behåller filer som raderats i portalen, eftersom servrarna inte får radera. Det är säkrare men kräver att IT-drift städar ibland.
