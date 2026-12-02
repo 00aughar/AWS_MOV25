@@ -306,6 +306,37 @@ ls: cannot access '/home/ec2-user/.aws/credentials': No such file or directory
 
 Testet bekräftar simuleringen i praktiken. Servern läser backupen med rollen `nordvik-web-role` (`assumed-role` i felmeddelandet), men raderingen nekas av den uttryckliga Deny-satsen i rollen. Det finns ingen nyckelfil, och `AWS_SECRET_ACCESS_KEY` saknas i miljön (0). Behörigheten kommer bara från instance profile, som underlaget kräver.
 
+**Praktiskt test: inloggning som den externa konsulten** (2/12, i den återskapade miljön)
+
+Användaren `nordvik-konsult` fick ett tillfälligt lösenord som måste bytas vid första inloggningen. Lösenordet sattes med CLI och finns inte i koden. Efter testet togs lösenordet och MFA-enheten bort igen.
+
+| # | Test | Resultat | Varför |
+|---|---|---|---|
+| 1 | Första inloggningen | Lösenordet måste bytas | `--password-reset-required` |
+| 2 | EC2 → Instances **utan MFA** | **Nekad**: *explicit deny in an identity-based policy: …policy/nordvik-krav-mfa* | MFA-policyn nekar allt utom att sätta upp MFA |
+| 3 | EC2 → Instances **med MFA** | Bastion och båda webbservrarna visas | `AmazonEC2ReadOnlyAccess` |
+| 4 | CloudWatch → dashboarden `nordvik-drift` | Visas, med alla tio larm | `CloudWatchReadOnlyAccess` |
+| 5 | Avsluta en webbserver | **Nekad**: *no identity-based policy allows the ec2:TerminateInstances action* | Konsulten har bara läsrättigheter |
+| 6 | S3, backup-bucketen | **Nekad**: *You don't have permissions to list buckets* | Ingen S3-behörighet alls |
+| 7 | Secrets Manager | **Nekad**: *You don't have permission to view or select from existing secrets* | Ingen behörighet, plus Deny på `GetSecretValue` |
+| 8 | EC2 i Europe (Ireland) | **Nekad**: *explicit deny in an identity-based policy: …policy/nordvik-endast-sverige* | Regionspärren |
+
+![alt text](<Konsult första inlogg.png>)
+![alt text](<Konsult nekas åtkomst instans utan MFA.png>)
+![alt text](<Konsult visas instans MFA aktiverad.png>)
+![alt text](<Konsult åtkomst dashboard.png>)
+![alt text](<Konsult nekas terminering av instans.png>)
+![alt text](<Konsult nekas S3 bucket.png>)
+![alt text](<Konsult nekas secret manager.png>)
+![alt text](<Konsult nekas åtkomst instans annan region.png>)
+
+Testet bekräftar simuleringen ovan i praktiken, och felmeddelandena visar vilket lager som stoppade varje försök:
+- **MFA-kravet** och **regionspärren** nekar med *explicit deny* och namnger våra egna policyer `nordvik-krav-mfa` och `nordvik-endast-sverige`.
+- **Att avsluta en server** nekas eftersom ingen policy tillåter det. Konsulten har bara fått läsrättigheter.
+- **Backuperna och hemligheterna** är skyddade i två lager. Konsulten har inga S3- eller Secrets Manager-behörigheter, så hen ser inte ens bucketen eller hemligheterna. Deny-satsen `NekaDataOchHemligheter` stoppar dessutom `s3:GetObject` och `secretsmanager:GetSecretValue`, om någon senare skulle ge konsulten bredare läsrättigheter.
+
+Konsulten kan alltså göra exakt det underlaget säger, läsa instanser, larm och loggar, och inget mer.
+
 ## Delmoment 3, Nätverk och säkerhet
 
 **Defense in depth, lager för lager:**
@@ -1212,7 +1243,7 @@ Lösningen har tre tjänsteroller, två grupper för människor och tre egna pol
 - **Sajtkollen i Lambda** får bara skicka mätvärden till sitt eget namespace, med ett villkor på `cloudwatch:namespace`.
 - **IT-drift** och **konsulten** delar MFA-kravet och regionspärren, men konsulten har dessutom en Deny för data och hemligheter som gäller även om någon senare lägger till mer.
 
-Behörigheterna är bevisade med `simulate-principal-policy`, och inte bara beskrivna (se Delmoment 2).
+Behörigheterna är bevisade med `simulate-principal-policy` och i praktiken: en riktig inloggning som konsulten och ett raderingsförsök från webbservrarna (se Delmoment 2).
 
 ## Huvudsakligen IaC, parametriserad och återskapbar
 
