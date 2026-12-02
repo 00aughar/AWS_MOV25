@@ -280,6 +280,32 @@ Webbläsaren visar "Inte säker", eftersom portalen än så länge bara har HTTP
   ec2:RunInstances                   *                                              MFA=false eu-north-1   -> explicitDeny
 ```
 
+Praktiskt test från webbservrarna (bash V49/testa-radera.sh), i den återskapade miljön 2/12:
+
+```
+Bucket: nordvik-backup-00aughar-01   Testfil: db/nordvik-db-20261130-100531.sql.gz
+=== 10.20.1.71 ===
+--- Lasa (ska fungera):
+download: s3://nordvik-backup-00aughar-01/db/nordvik-db-20261130-100531.sql.gz to ../../tmp/test.gz
+-rw-rw-r--. 1 ec2-user ec2-user 20646 Nov 30 10:05 /tmp/test.gz
+--- Radera (ska nekas):
+delete failed: s3://nordvik-backup-00aughar-01/db/nordvik-db-20261130-100531.sql.gz An error occurred (AccessDenied)
+when calling the DeleteObject operation: User: arn:aws:sts::xxxxxxxxxxxx:assumed-role/nordvik-web-role/i-0c414f5e67dd065e3
+is not authorized to perform: s3:DeleteObject on resource: "arn:aws:s3:::nordvik-backup-00aughar-01/db/nordvik-db-20261130-100531.sql.gz"
+with an explicit deny in an identity-based policy
+Slutkod: 1
+--- Nycklar pa servern (ska saknas):
+ls: cannot access '/home/ec2-user/.aws/credentials': No such file or directory
+0
+=== 10.20.2.168 ===
+(samma resultat: läsning fungerar, radering AccessDenied med explicit deny, inga nycklar)
+
+=== Filen finns kvar i S3 ===
+2026-11-30 11:05:33      20646 nordvik-db-20261130-100531.sql.gz
+```
+
+Testet bekräftar simuleringen i praktiken. Servern läser backupen med rollen `nordvik-web-role` (`assumed-role` i felmeddelandet), men raderingen nekas av den uttryckliga Deny-satsen i rollen. Det finns ingen nyckelfil, och `AWS_SECRET_ACCESS_KEY` saknas i miljön (0). Behörigheten kommer bara från instance profile, som underlaget kräver.
+
 ## Delmoment 3, Nätverk och säkerhet
 
 **Defense in depth, lager för lager:**
@@ -600,6 +626,40 @@ Total Objects: 3
 ```
 
 Bara en av de två servrarna tog backupen, den med lägst instans-ID. Den andra hoppade över. Bilden blev tre objekt i filspegeln, eftersom WordPress sparar originalet och förminskade versioner. Databasdumpen växte från 20 kB till 171 kB när innehåll lades till.
+
+**Återställning från backup efter riv och res**
+
+Den 30/11 revs hela miljön med `riv-allt.sh`. Den 2/12 byggdes den upp igen från repot med `bygg-allt.sh`, med ny databas, ny EFS och ny lastbalanserare. Därefter återställdes portalen från backupen i S3 med bash `V49/aterstall.sh`:
+
+```
+Aterstaller fran s3://nordvik-backup-00aughar-01 till http://nordvik-alb-275263320.eu-north-1.elb.amazonaws.com via webbservern 10.20.1.71
+07:48:03  Dump: s3://nordvik-backup-00aughar-01/db/nordvik-db-20261130-102704.sql.gz
+07:48:05  Innan: 1 inlagg
+07:48:07  Databasen inlast
+07:48:07  Byter http://nordvik-alb-275511447.eu-north-1.elb.amazonaws.com -> http://nordvik-alb-275263320.eu-north-1.elb.amazonaws.com
+Table   Column  Replacements    Type
+wp_options      option_value    2       PHP
+wp_posts        post_content    4       SQL
+wp_posts        guid    9       SQL
+wp_users        user_url        1       SQL
+Success: Made 16 replacements.
+07:48:09  Administratorens losenord satt fran Secrets Manager
+07:48:10  Filer aterstallda: 3 st
+07:48:11  Efter: 2 inlagg
+ID      post_title      post_date
+6       Test inlägg Nordvik Fastigheter 2026-11-30 10:26:18
+1       Hello world!    2026-11-30 09:46:07
+```
+![alt text](<WP inlägg uppe från backup.png>)
+
+Testinlägget från 30/11 och dess bild finns tillbaka i en helt ny miljö. Backupen överlevde att databasen, EFS och servrarna revs, eftersom den ligger i en egen stack som inte rivs. Skriptet gör tre saker som en återställning kräver:
+
+- **Byter lastbalanserarens adress**. Den nya miljön har en ny ALB-adress, och WordPress sparar adressen i innehållet, till exempel i bildlänkar. 16 förekomster byttes.
+- **Sätter administratörens lösenord från den nya miljöns Secrets Manager**, eftersom det gamla lösenordet försvann med datastacken.
+- **Kör allt på webbservern med dess IAM-roll**. Inga lösenord eller nycklar skickas från min dator.
+
+Återställningen tog åtta sekunder. Det visar att backupen inte bara finns, utan också går att använda, vilket är det som räknas om databasen eller filerna skulle gå förlorade.
+
 
 ## Delmoment 5, IaC
 
@@ -1157,6 +1217,8 @@ Behörigheterna är bevisade med `simulate-principal-policy`, och inte bara besk
 ## Huvudsakligen IaC, parametriserad och återskapbar
 
 Allt i miljön skapas av de sju stackarna: nätverk, säkerhet, databas, lagring, servrar, skalning, backup, IAM, larm, dashboard, loggfrågor, sajtkoll och budget. Det enda manuella steget är att bekräfta prenumerationen i mailet. `riv-allt.sh` och `bygg-allt.sh` återskapar miljön från repot, och backuperna och kontots behörigheter finns kvar mellan gångerna.
+
+Hela miljön byggdes från repot med bygg-allt.sh den 30/11. Under bygget nekade kontots Free plan 30 dagars RDS-backup, och det löstes med parametern Environment=free i stället för med en ändring i konsolen, så att lösningen fortfarande är helt kod. Samma kväll revs miljön med riv-allt.sh. Den 2/12 byggdes den upp igen från repot och återställdes från backupen i S3, med testinlägget och bilden tillbaka (se Delmoment 4). Det är hela kedjan: riva, återskapa från repot och återställa data.
 
 ## Defense in depth i väsentliga delar
 
@@ -3600,6 +3662,107 @@ case "$1" in
       --query "DBInstances[0].[MultiAZ,AvailabilityZone,SecondaryAvailabilityZone]" --output table ;;
   *) echo "Anvandning: bash V49/testa-robusthet.sh <server|zon|databas>"; exit 1 ;;
 esac
+```
+
+*aterstall.sh*
+```
+#!/bin/bash
+# aterstall.sh - Aterstaller portalen fran backupen i S3 till en nybyggd miljo.
+# Visar att backuperna gar att anvanda: databasen och de uppladdade filerna kommer tillbaka.
+# Kor i Git Bash pa din dator, efter bygg-allt.sh:
+#   bash V49/aterstall.sh                 (senaste dumpen)
+#   bash V49/aterstall.sh <filnamn>       (en viss dump, t.ex. nordvik-db-20261130-102704.sql.gz)
+# Skriptet loggar in pa en webbserver via bastion och kor aterstallningen dar, med serverns
+# IAM-roll. Inga nycklar eller losenord skickas fran din dator.
+
+REGION="eu-north-1"
+PREFIX="nordvik"
+KEY="${KEY:-$HOME/.ssh/aws_webserver.pem}"
+DUMP="$1"
+[ -f "$KEY" ] || { echo "FEL: hittar inte nyckeln $KEY. Ange KEY=<sokvag>"; exit 1; }
+
+out () { aws cloudformation describe-stacks --stack-name "$PREFIX-$1" --region "$REGION" \
+  --query "Stacks[0].Outputs[?OutputKey=='$2'].OutputValue" --output text | tr -d '\r'; }
+BUCKET=$(out backup BackupBucketName)
+DBHOST=$(out data DbEndpoint)
+DBSECRET=$(out data DbSecretArn)
+ADMINSECRET=$(out data WpAdminSecretArn)
+SITE=$(out skala SiteUrl)
+BASTION=$(out webb BastionPublicIp)
+WEBB=$(aws ec2 describe-instances --region "$REGION" \
+  --filters "Name=tag:Name,Values=$PREFIX-web" "Name=instance-state-name,Values=running" \
+  --query "sort_by(Reservations[].Instances[],&InstanceId)[0].PrivateIpAddress" --output text | tr -d '\r')
+
+echo "Aterstaller fran s3://$BUCKET till $SITE via webbservern $WEBB"
+ssh -i "$KEY" -o StrictHostKeyChecking=accept-new -o ConnectTimeout=10 \
+  -o ProxyCommand="ssh -i $KEY -o StrictHostKeyChecking=accept-new -W %h:%p ec2-user@$BASTION" \
+  "ec2-user@$WEBB" \
+  "sudo REGION=$REGION BUCKET=$BUCKET DBHOST=$DBHOST DBSECRET=$DBSECRET ADMINSECRET=$ADMINSECRET SITE=$SITE DUMP=$DUMP bash -s" <<'FJARR'
+set -e -o pipefail
+export HOME=/root
+logg () { echo "$(date -u +%H:%M:%S)  $*"; }
+falt () { python3 -c "import sys, json; print(json.load(sys.stdin)['$1'])"; }
+cd /var/www/html
+
+# 1. Valj dump: angiven eller den senaste i db/
+[ -n "$DUMP" ] || DUMP=$(aws s3 ls "s3://$BUCKET/db/" --region "$REGION" | sort | tail -1 | awk '{print $4}')
+logg "Dump: s3://$BUCKET/db/$DUMP"
+aws s3 cp "s3://$BUCKET/db/$DUMP" /tmp/aterstall.sql.gz --region "$REGION" --only-show-errors
+
+# 2. Las in databasen over TLS, med inloggningen fran Secrets Manager
+S=$(aws secretsmanager get-secret-value --secret-id "$DBSECRET" --region "$REGION" --query SecretString --output text)
+U=$(echo "$S" | falt username)
+export MYSQL_PWD=$(echo "$S" | falt password)
+logg "Innan: $(wp post list --post_type=post --format=count --allow-root) inlagg"
+gunzip -c /tmp/aterstall.sql.gz | mysql -h "$DBHOST" -u "$U" --ssl wordpress
+rm -f /tmp/aterstall.sql.gz
+logg "Databasen inlast"
+
+# 3. Den gamla miljon hade en annan ALB-adress. Byt den i innehallet, t.ex. bildlankar.
+GAMMAL=$(mysql -h "$DBHOST" -u "$U" --ssl -N -e "SELECT option_value FROM wp_options WHERE option_name='home'" wordpress)
+unset MYSQL_PWD
+if [ -n "$GAMMAL" ] && [ "$GAMMAL" != "$SITE" ]; then
+  logg "Byter $GAMMAL -> $SITE"
+  wp search-replace "$GAMMAL" "$SITE" --all-tables --report-changed-only --allow-root
+fi
+
+# 4. Administratoren far den nya miljons losenord fran Secrets Manager
+A=$(aws secretsmanager get-secret-value --secret-id "$ADMINSECRET" --region "$REGION" --query SecretString --output text)
+wp user update "$(echo "$A" | falt username)" --user_pass="$(echo "$A" | falt password)" --allow-root --skip-email >/dev/null
+logg "Administratorens losenord satt fran Secrets Manager"
+
+# 5. Filerna fran filspegeln tillbaka till EFS
+aws s3 sync "s3://$BUCKET/files/uploads/" /var/www/html/wp-content/uploads/ --region "$REGION" --only-show-errors
+chown -R apache:apache /var/www/html/wp-content/uploads
+logg "Filer aterstallda: $(find /var/www/html/wp-content/uploads -type f | wc -l) st"
+
+# 6. Resultat
+logg "Efter: $(wp post list --post_type=post --format=count --allow-root) inlagg"
+wp post list --post_type=post --fields=ID,post_title,post_date --allow-root
+FJARR
+
+echo ""
+echo "Klart. Oppna $SITE i webblasaren, inlagget och bilden ska synas igen."
+```
+
+*testa-radera.sh*
+```
+#!/bin/bash
+# testa-radera.sh - Visar i praktiken att webbservrarna inte kan radera backuper.
+# Kor i Git Bash:  bash V49/testa-radera.sh
+# Fran en webbserver, med serverns IAM-roll: forst en lasning (ska fungera), sedan en
+# radering av den aldsta dumpen (ska nekas med AccessDenied).
+
+DIR="$(cd "$(dirname "$0")" && pwd)"
+REGION="eu-north-1"
+BUCKET=$(aws cloudformation describe-stacks --stack-name nordvik-backup --region "$REGION" \
+  --query "Stacks[0].Outputs[?OutputKey=='BackupBucketName'].OutputValue" --output text | tr -d '\r')
+AELDST=$(aws s3 ls "s3://$BUCKET/db/" --region "$REGION" | sort | head -1 | awk '{print $4}')
+echo "Bucket: $BUCKET   Testfil: db/$AELDST"
+bash "$DIR/anslut.sh" alla "echo '--- Lasa (ska fungera):'; aws s3 cp s3://$BUCKET/db/$AELDST /tmp/test.gz --region $REGION && ls -l /tmp/test.gz && rm /tmp/test.gz; echo '--- Radera (ska nekas):'; aws s3 rm s3://$BUCKET/db/$AELDST --region $REGION; echo \"Slutkod: \$?\"; echo '--- Nycklar pa servern (ska saknas):'; ls ~/.aws/credentials /root/.aws/credentials 2>&1 | head -2; env | grep -c AWS_SECRET_ACCESS_KEY"
+echo ""
+echo "=== Filen finns kvar i S3 ==="
+aws s3 ls "s3://$BUCKET/db/$AELDST" --region "$REGION"
 ```
 
 *logs-insights.txt*
