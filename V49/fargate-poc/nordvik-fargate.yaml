@@ -1,0 +1,274 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: >
+  Nordvik Fastigheter AB - proof of concept for steg 2 i cloud native-strategin.
+  WordPress som container pa ECS Fargate, med samma RDS, EFS och hemligheter som
+  EC2-servrarna och bakom samma ALB. En viktad lyssnarregel delar trafiken mellan
+  EC2 och Fargate, som i flyttplanen (90/10 -> 50/50 -> 0/100). Byggs efter de
+  andra stackarna och rivs forst. Grundlosningen andras inte.
+
+Parameters:
+  Prefix:
+    Type: String
+    Default: nordvik
+  Image:
+    Type: String
+    Default: public.ecr.aws/docker/library/wordpress:php8.3-apache
+    Description: Officiella WordPress-avbilden via ECR Public (ingen grans for anonyma nedladdningar som pa Docker Hub)
+  TaskCpu:
+    Type: String
+    Default: "256"
+    AllowedValues: ["256", "512"]
+    Description: 256 = 0,25 vCPU, storleken som rekommendationen i Delmoment 8 bygger pa
+  TaskMemory:
+    Type: String
+    Default: "512"
+    AllowedValues: ["512", "1024"]
+  DesiredCount:
+    Type: Number
+    Default: 2
+    Description: En task per zon
+  MaxCount:
+    Type: Number
+    Default: 6
+  Ec2Weight:
+    Type: Number
+    Default: 50
+    MinValue: 0
+    MaxValue: 100
+    Description: Andel trafik till EC2-servrarna
+  FargateWeight:
+    Type: Number
+    Default: 50
+    MinValue: 0
+    MaxValue: 100
+    Description: Andel trafik till Fargate. Flyttplanen - 10, 50, 100
+
+Resources:
+  # ================= Loggar: containern skriver direkt till CloudWatch, ingen agent =================
+  LogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub "/${Prefix}/fargate"
+      RetentionInDays: 30
+
+  # ================= Roller =================
+  # Execution role: det ECS sjalv gor innan containern startar - hamta avbilden,
+  # lasa databasens hemlighet och skriva loggar.
+  ExecutionRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub "${Prefix}-fargate-execution-role"
+      Description: ECS hamtar avbilden, laser databasens hemlighet och skriver loggar
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal: { Service: ecs-tasks.amazonaws.com }
+            Action: sts:AssumeRole
+            Condition:
+              StringEquals: { "aws:SourceAccount": !Ref AWS::AccountId }
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/service-role/AmazonECSTaskExecutionRolePolicy
+      Policies:
+        - PolicyName: LasDatabasensHemlighet
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action: secretsmanager:GetSecretValue
+                Resource: !ImportValue { "Fn::Sub": "${Prefix}-DbSecretArn" }
+
+  # Task role: det appen i containern far gora. WordPress anropar inga AWS-tjanster,
+  # sa rollen ger bara ECS Exec, som ersatter bastion och SSH.
+  TaskRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub "${Prefix}-fargate-task-role"
+      Description: Bara ECS Exec - inloggning i containern via IAM i stallet for SSH
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal: { Service: ecs-tasks.amazonaws.com }
+            Action: sts:AssumeRole
+            Condition:
+              StringEquals: { "aws:SourceAccount": !Ref AWS::AccountId }
+      Policies:
+        - PolicyName: EcsExec
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action:
+                  - ssmmessages:CreateControlChannel
+                  - ssmmessages:CreateDataChannel
+                  - ssmmessages:OpenControlChannel
+                  - ssmmessages:OpenDataChannel
+                Resource: "*"
+
+  # ================= Klustret och containern =================
+  Cluster:
+    Type: AWS::ECS::Cluster
+    Properties:
+      ClusterName: !Sub "${Prefix}-fargate"
+      ClusterSettings:
+        - { Name: containerInsights, Value: disabled }   # kostar extra, matvardena for tjansten racker
+
+  TaskDefinition:
+    Type: AWS::ECS::TaskDefinition
+    Properties:
+      Family: !Sub "${Prefix}-wordpress"
+      RequiresCompatibilities: [FARGATE]
+      NetworkMode: awsvpc
+      Cpu: !Ref TaskCpu
+      Memory: !Ref TaskMemory
+      RuntimePlatform: { OperatingSystemFamily: LINUX, CpuArchitecture: X86_64 }
+      ExecutionRoleArn: !GetAtt ExecutionRole.Arn
+      TaskRoleArn: !GetAtt TaskRole.Arn
+      Volumes:
+        - Name: wp-content                      # samma EFS som EC2-servrarna, med TLS
+          EFSVolumeConfiguration:
+            FilesystemId: !ImportValue { "Fn::Sub": "${Prefix}-EfsId" }
+            TransitEncryption: ENABLED
+            RootDirectory: /
+      ContainerDefinitions:
+        - Name: wordpress
+          Image: !Ref Image
+          Essential: true
+          PortMappings: [{ ContainerPort: 80, Protocol: tcp }]
+          MountPoints:
+            - { SourceVolume: wp-content, ContainerPath: /var/www/html/wp-content }
+          Environment:
+            - Name: WORDPRESS_DB_HOST
+              Value: !ImportValue { "Fn::Sub": "${Prefix}-DbEndpoint" }
+            - Name: WORDPRESS_DB_NAME
+              Value: wordpress
+            - Name: WORDPRESS_CONFIG_EXTRA      # samma installningar som pa EC2, och en header som visar kallan
+              Value: !Sub
+                - |
+                  define( 'MYSQL_CLIENT_FLAGS', MYSQLI_CLIENT_SSL );
+                  define( 'WP_HOME', '${Site}' );
+                  define( 'WP_SITEURL', '${Site}' );
+                  define( 'DISALLOW_FILE_EDIT', true );
+                  if ( ! headers_sent() ) { header( 'X-Nordvik-Kalla: fargate ' . gethostname() ); }
+                - Site: !ImportValue { "Fn::Sub": "${Prefix}-SiteUrl" }
+          Secrets:                              # hamtas av ECS vid start, syns inte i task-definitionen
+            - Name: WORDPRESS_DB_USER
+              ValueFrom: !Sub
+                - "${S}:username::"
+                - S: !ImportValue { "Fn::Sub": "${Prefix}-DbSecretArn" }
+            - Name: WORDPRESS_DB_PASSWORD
+              ValueFrom: !Sub
+                - "${S}:password::"
+                - S: !ImportValue { "Fn::Sub": "${Prefix}-DbSecretArn" }
+          LogConfiguration:
+            LogDriver: awslogs
+            Options:
+              awslogs-group: !Ref LogGroup
+              awslogs-region: !Ref AWS::Region
+              awslogs-stream-prefix: wordpress
+
+  # ================= Lastbalanseraren: ny target group och viktad regel =================
+  FargateTargetGroup:
+    Type: AWS::ElasticLoadBalancingV2::TargetGroup
+    Properties:
+      Name: !Sub "${Prefix}-fargate-tg"
+      VpcId: !ImportValue { "Fn::Sub": "${Prefix}-VpcId" }
+      Protocol: HTTP
+      Port: 80
+      TargetType: ip                            # Fargate-tasks registreras med sin IP, inte som instanser
+      HealthCheckPath: /wp-login.php
+      Matcher: { HttpCode: "200" }
+      HealthCheckIntervalSeconds: 15
+      HealthyThresholdCount: 2
+      UnhealthyThresholdCount: 3
+      TargetGroupAttributes:
+        - { Key: deregistration_delay.timeout_seconds, Value: "30" }
+
+  WeightedRule:
+    Type: AWS::ElasticLoadBalancingV2::ListenerRule
+    Properties:
+      ListenerArn: !ImportValue { "Fn::Sub": "${Prefix}-ListenerArn" }
+      Priority: 10
+      Conditions:
+        - Field: path-pattern
+          PathPatternConfig: { Values: ["/*"] }
+      Actions:
+        - Type: forward
+          ForwardConfig:
+            TargetGroups:
+              - TargetGroupArn: !ImportValue { "Fn::Sub": "${Prefix}-TargetGroupArn" }
+                Weight: !Ref Ec2Weight
+              - TargetGroupArn: !Ref FargateTargetGroup
+                Weight: !Ref FargateWeight
+
+  # ================= Tjansten =================
+  Service:
+    Type: AWS::ECS::Service
+    DependsOn: WeightedRule                     # target groupen maste hora till lyssnaren forst
+    Properties:
+      ServiceName: !Sub "${Prefix}-wordpress"
+      Cluster: !Ref Cluster
+      LaunchType: FARGATE
+      TaskDefinition: !Ref TaskDefinition
+      DesiredCount: !Ref DesiredCount
+      EnableExecuteCommand: true
+      HealthCheckGracePeriodSeconds: 180
+      DeploymentConfiguration:
+        MinimumHealthyPercent: 100
+        MaximumPercent: 200
+        DeploymentCircuitBreaker: { Enable: true, Rollback: true }
+      NetworkConfiguration:
+        AwsvpcConfiguration:
+          AssignPublicIp: ENABLED               # ingen NAT gateway, samma avvagning som for EC2
+          Subnets:
+            - !ImportValue { "Fn::Sub": "${Prefix}-PublicSubnetAId" }
+            - !ImportValue { "Fn::Sub": "${Prefix}-PublicSubnetBId" }
+          SecurityGroups:
+            - !ImportValue { "Fn::Sub": "${Prefix}-WebSgId" }   # samma regler: in fran ALB, ut till databas och EFS
+      LoadBalancers:
+        - ContainerName: wordpress
+          ContainerPort: 80
+          TargetGroupArn: !Ref FargateTargetGroup
+
+  # ================= Skalning: samma princip som for EC2 =================
+  ScalableTarget:
+    Type: AWS::ApplicationAutoScaling::ScalableTarget
+    Properties:
+      ServiceNamespace: ecs
+      ScalableDimension: ecs:service:DesiredCount
+      ResourceId: !Sub "service/${Cluster}/${Service.Name}"
+      MinCapacity: !Ref DesiredCount
+      MaxCapacity: !Ref MaxCount
+      ScheduledActions:                         # manadsskiftet, som Auto Scaling-gruppen
+        - ScheduledActionName: manadsskifte-start
+          Schedule: "cron(0 6 25 * ? *)"
+          Timezone: Europe/Stockholm
+          ScalableTargetAction: { MinCapacity: 4 }
+        - ScheduledActionName: manadsskifte-slut
+          Schedule: "cron(0 1 3 * ? *)"
+          Timezone: Europe/Stockholm
+          ScalableTargetAction: { MinCapacity: !Ref DesiredCount }
+
+  CpuScaling:
+    Type: AWS::ApplicationAutoScaling::ScalingPolicy
+    Properties:
+      PolicyName: !Sub "${Prefix}-fargate-cpu50"
+      PolicyType: TargetTrackingScaling
+      ScalingTargetId: !Ref ScalableTarget
+      TargetTrackingScalingPolicyConfiguration:
+        PredefinedMetricSpecification:
+          PredefinedMetricType: ECSServiceAverageCPUUtilization
+        TargetValue: 50
+        ScaleOutCooldown: 60
+        ScaleInCooldown: 300
+
+Outputs:
+  ClusterName:
+    Value: !Ref Cluster
+  ServiceName:
+    Value: !GetAtt Service.Name
+  FargateTargetGroupArn:
+    Value: !Ref FargateTargetGroup
+  LogGroupName:
+    Value: !Ref LogGroup

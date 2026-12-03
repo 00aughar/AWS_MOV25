@@ -1,5 +1,5 @@
 #!/bin/bash
-# riv-allt.sh - River miljon i omvand ordning: overvakning -> skala -> webb -> data -> natverk
+# riv-allt.sh - River miljon i omvand ordning: (fargate) -> overvakning -> skala -> webb -> data -> natverk
 # En stack kan inte tas bort sa lange en annan stack importerar dess exports.
 # Konto- och backupstacken rivs INTE: anvandarna, budgeten och backuperna finns kvar.
 # Skriptet kontrollerar forst att det finns en databasbackup fran det senaste dygnet.
@@ -29,6 +29,10 @@ riv () {
     && echo "Borttagen: $PREFIX-$1" || { echo "FEL: kunde inte ta bort $PREFIX-$1"; exit 1; }
 }
 
+# Fargate-stacken (proof of concept) finns bara om den har byggts
+if aws cloudformation describe-stacks --stack-name "$PREFIX-fargate" --region "$REGION" >/dev/null 2>&1; then
+  riv fargate
+fi
 riv overvakning
 riv skala
 riv webb

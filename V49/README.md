@@ -705,6 +705,7 @@ Lösningen består av sju CloudFormation-stackar i `V49`, versionshanterade i Gi
 | `nordvik-webb` | Webbrollen, agentens konfiguration, log groups, bastion | Ja |
 | `nordvik-skala` | ALB, launch template, Auto Scaling, schemaläggning, backupjobbet | Ja |
 | `nordvik-overvakning` | SNS, larm, dashboard, loggfrågor, sajtkoll | Ja |
+| `nordvik-fargate` | Proof of concept: WordPress på ECS Fargate bakom samma ALB, med viktad routing (se Delmoment 8) | Ja, först |
 
 Kontostacken deployas i us-east-1, eftersom resurstypen `AWS::Budgets::Budget` inte finns i CloudFormation i eu-north-1. Det påverkar inte kravet att all data ska ligga i Sverige: IAM och Budgets är globala tjänster för hela kontot och lagrar inga hyresgästdata. Alla resurser med Nordviks data ligger i eu-north-1.
 
@@ -1169,7 +1170,7 @@ Det som återstår att sköta på servernivå är webbservrarna: operativsystem,
 |---|---|---|---|
 | 0 | Data, filer, hemligheter, lastbalansering och skalning hanteras av AWS | RDS, EFS, Secrets Manager, ALB, Auto Scaling, S3 | Klart |
 | 1 | Små jobb körs serverless | Lambda, EventBridge | Klart: sajtkollen |
-| 2 | WordPress körs som container | ECR, ECS, Fargate | Rekommenderat nästa steg |
+| 2 | WordPress körs som container | ECR, ECS, Fargate | Rekommenderat nästa steg. Proof of concept genomfört, se nedan. |
 | 3 | Fler händelsestyrda jobb, till exempel att förminska bilder när en hyresgäst laddar upp | Lambda, S3 | Kräver att uppladdningar hamnar i S3 |
 
 Varje steg tas först när det föregående har mätvärden, loggar och larm.
@@ -1202,7 +1203,197 @@ Bort: webbservrar 15,77 + EBS 1,34 + månadsskiftet 4,50 + bastion 8,55 + en IPv
 (0,5 vCPU + 1 GB: 2 × 730 h × 0,0272 + 2 × 192 h × 0,0272 ≈ 50, totalt ≈ 135 USD)
 ```
 
-**Rekommendation:** flytta webbservrarna till Fargate med 0,25 vCPU och 0,5 GB per task, efter ett lasttest som visar att den storleken klarar cirka 20 besökare per task. Då ryms lösningen i budgeten och Nordvik slipper serverunderhållet, vilket är deras uttalade mål. Om lasttestet visar att större tasks behövs är det ett beslut för Nordvik om de vill höja budgeten för minskat underhåll.
+**Rekommendation:** flytta webbservrarna till Fargate, eftersom det tar bort serverunderhållet, som är Nordviks uttalade mål. Gör det i två steg. Lasttestet i proof of concept-avsnittet nedan visade att 0,25 vCPU per task inte räcker för månadsskiftets topp utan sidcache. Därför läggs först en sidcache in framför WordPress och testas igen. Om små tasks då räcker blir kostnaden cirka 110 USD och ryms i budgeten. Om de inte räcker krävs 0,5 vCPU och cirka 135 USD, och då är det ett beslut för Nordvik om minskat underhåll är värt en högre budget.
+
+### Proof of concept: steg 2 genomfört i liten skala
+ 
+För att pröva rekommendationen i praktiken byggdes steg 2 som en egen stack, `nordvik-fargate.yaml`, ovanpå den befintliga miljön den 3/12. Grundlösningen ändrades inte, förutom att skalstacken nu exporterar lyssnaren och target groupen. Testet kördes från en separat testmapp, V49-fargate, för att inte påverka grundlösningen. Filerna ligger nu i V49/fargate-poc, med en README som visar hur de körs.
+ 
+| Steg i flyttplanen | Genomfört |
+|---|---|
+| Container från officiell avbild | `wordpress:php8.3-apache`, hämtad via ECR Public |
+| Samma EFS och hemligheter | EFS på `wp-content` med TLS. Databasens användare och lösenord hämtas från Secrets Manager av ECS (`secrets`) och syns inte i task-definitionen. |
+| Rekommenderad storlek | **0,25 vCPU och 0,5 GB** per task |
+| Två tasks i två zoner | En i eu-north-1a och en i eu-north-1b, med samma `web-sg` |
+| Samma ALB, target type `ip` | `nordvik-fargate-tg` och en viktad lyssnarregel |
+| Application Auto Scaling | 2–6 tasks, CPU 50 % och samma schema för månadsskiftet |
+| ECS Exec i stället för bastion | Task-rollen får bara ECS Exec |
+| Loggar utan agent | `awslogs` till `/nordvik/fargate` |
+ 
+Två nya roller med snävt avgränsad behörighet: en **execution role**, där ECS får hämta avbilden, skriva loggar och läsa *bara* databasens hemlighet, och en **task role**, där containern bara får ECS Exec, eftersom WordPress inte anropar några AWS-tjänster.
+ 
+**Steg 5a, 50/50** (`bash V49-fargate/testa-fargate.sh`):
+ 
+```text
+=== Tjansten ===
+|  Kor      |  2                                                                         |
+|  Onskat   |  2                                                                         |
+|  Startlage|  FARGATE                                                                   |
+|  Status   |  ACTIVE                                                                    |
+=== Tasks, en per zon ===
+|  58cb56b59fe44df8870314d44120d0b5 |  eu-north-1b |  RUNNING |  256 |  512  |
+|  a269f85d466644c891c6eac059ef048f |  eu-north-1a |  RUNNING |  256 |  512  |
+=== Storlek och roller i task-definitionen ===
+|  Avbild       |  public.ecr.aws/docker/library/wordpress:php8.3-apache           |
+|  CPU          |  256                                                             |
+|  ExecutionRole|  arn:aws:iam::xxxxxxxxxxxx:role/nordvik-fargate-execution-role   |
+|  Hemligheter  |  WORDPRESS_DB_USER, WORDPRESS_DB_PASSWORD                        |
+|  Minne        |  512                                                             |
+|  TaskRole     |  arn:aws:iam::xxxxxxxxxxxx:role/nordvik-fargate-task-role        |
+=== Mal i Fargates target group ===
+|  10.20.1.19|  eu-north-1a  |  healthy  |
+|  10.20.2.11|  eu-north-1b  |  healthy  |
+=== Viktad regel i lyssnaren ===
+|  nordvik-web-tg/6767dc77e00d893b      |  50 |
+|  nordvik-fargate-tg/b1fb4cc40823d341  |  50 |
+=== 20 anrop till http://nordvik-alb-1838745151.eu-north-1.elb.amazonaws.com/wp-login.php ===
+  200  fargate ip-10-20-1-19.eu-north-1.compute.internal
+  200  ec2
+  200  ec2
+  200  ec2
+  200  fargate ip-10-20-2-11.eu-north-1.compute.internal
+  ...
+Fargate: 6   EC2: 14   av 20
+```
+ 
+**Steg 5b, all trafik till Fargate**, med ett change set:
+ 
+```text
+$ bash V49-fargate/andring.sh fargate Ec2Weight=0 FargateWeight=100
+=== Planerade andringar ===
+|  Modify|  WeightedRule |  AWS::ElasticLoadBalancingV2::ListenerRule  |  False  |
+Kor andringen? (j/n) j
+Klar: nordvik-fargate uppdaterad.
+ 
+$ bash V49-fargate/testa-fargate.sh 20
+=== Viktad regel i lyssnaren ===
+|  nordvik-web-tg/6767dc77e00d893b      |  0   |
+|  nordvik-fargate-tg/b1fb4cc40823d341  |  100 |
+=== 20 anrop ===
+  200  fargate ip-10-20-1-19.eu-north-1.compute.internal
+  200  fargate ip-10-20-2-11.eu-north-1.compute.internal
+  200  fargate ip-10-20-2-11.eu-north-1.compute.internal
+  ...
+Fargate: 20   EC2: 0   av 20
+=== Containerns senaste loggrader ===
+2026-12-03T07:54:35 <besokarens IP> - - [03/Dec/2026:07:54:35 +0000] "GET /wp-login.php HTTP/1.1" 200 6897 "-" "curl/8.21.0"
+```
+
+![alt text](<Target group fargate 100.png>)
+
+**Vad testet visar:**
+- **Flytten fungerar utan avbrott.** Alla 40 anrop svarade 200. Övergången från 50/50 till 0/100 var en enda ändring av lyssnarregeln (Replacement `False`), och EC2-servrarna stod kvar som reserv. Att gå tillbaka är samma ändring åt andra hållet.
+- **0,25 vCPU och 0,5 GB räcker för att köra portalen,** med samma databas och filer som EC2. Lasttestet nedan visar hur mycket en task klarar.
+- **Fördelningen styrs av vikten, inte av servrarna.** Med 50/50 svarade Fargate på 6 av 20 anrop, eftersom ALB:n väljer per anrop och 20 anrop är få. Med 0/100 svarade Fargate på alla.
+- **Containern löser en känd begränsning.** Apache-konfigurationen i WordPress-avbilden läser `X-Forwarded-For`, så loggen visar besökarens riktiga IP-adress. På EC2 visas bara lastbalanserarens (se Kända begränsningar).
+- **Ingen agent och ingen SSH behövs.** Loggarna går direkt till CloudWatch, och ECS Exec ersätter bastion.
+ 
+**Lasttest på Fargate** (`bash V49-fargate/lasttest-fargate.sh`), 3/12, med vikten 0/100 så att all trafik gick till Fargate. Anropen skickades från en EC2-server mot ALB:n med Apache Bench, i tre steg på 60 sekunder mot portalens startsida utan cache.
+ 
+```text
+--- 5 samtidiga, 08:42:05 (UTC)
+Complete requests:      256
+Failed requests:        0
+Requests per second:    4.25 [#/sec] (mean)
+Time per request:       1175.558 [ms] (mean)
+  95%   2496
+--- 15 samtidiga, 08:43:06
+Complete requests:      261
+Failed requests:        0
+Requests per second:    4.34 [#/sec] (mean)
+Time per request:       3457.830 [ms] (mean)
+  95%   8248
+--- 30 samtidiga, 08:44:06
+Complete requests:      1003
+Failed requests:        801
+Non-2xx responses:      801
+Requests per second:    16.68 [#/sec] (mean)
+Time per request:       1798.142 [ms] (mean)
+  95%  11431
+ 
+=== Fargates CPU per minut under testet (procent av 0,25 vCPU) ===
+|  2026-12-03T09:41:00+01:00|  3.88   (medel)  |  4.80   (max)  |
+|  2026-12-03T09:42:00+01:00|  60.84           |  100.21        |
+|  2026-12-03T09:43:00+01:00|  75.26           |  99.95         |
+ 
+=== Skalningsaktiviteter for Fargate-tjansten ===
+|  2026-12-03T10:02:38+01:00 |  Successful |  Setting desired count to 2.  |
+|  2026-12-03T09:47:43+01:00 |  Successful |  Setting desired count to 3.  |
+```
+ 
+![alt text](<Fargate metrics uppskalning lasttest.png>)
+![alt text](<Lasttest fargate tasks.png>)
+ 
+| Steg | Anrop/s | Svarstid, medel | 95 % under | Fel |
+|---|---|---|---|---|
+| 5 samtidiga | 4,25 | 1,2 s | 2,5 s | 0 |
+| 15 samtidiga | 4,34 | 3,5 s | 8,2 s | 0 |
+| 30 samtidiga | (16,7) | 1,8 s | 11,4 s | 801 av 1003 |
+ 
+**Resultatet:**
+- **CPU är flaskhalsen.** Redan vid 5 samtidiga anrop nådde de två tasks 100 % CPU. Två tasks på 0,25 vCPU klarade cirka 4 sidvisningar per sekund, alltså cirka 2 per task.
+- **Taket nåddes vid 15 samtidiga.** Antalet anrop per sekund ökade inte, bara kön. Svarstiden steg till 3,5 sekunder i snitt.
+- **Vid 30 samtidiga blev tjänsten överbelastad.** 801 av 1003 anrop fick felsvar. Siffran för anrop per sekund är missvisande, eftersom felsvaren går snabbt.
+- **Minnet räckte.** Det steg bara till cirka 32 % av 0,5 GB.
+- **Skalningen fungerade, men för långsamt för ett kort test.** Application Auto Scaling ökade till 3 tasks kl. 09:47, cirka fem minuter efter att lasten började och två minuter efter att den tog slut, och skalade in igen kl. 10:02. Target tracking behöver några minuters mätvärden innan den agerar. Vid en riktig topp som månadsskiftet är det schemat som ser till att tasks är igång i förväg, precis som för EC2.
+ 
+ECS händelselogg under och efter testet:
+ 
+```text
+2026-12-03T09:45:28  has started 1 tasks: (task 2027c18d…). Amazon ECS replaced 1 tasks due to an unhealthy status.
+2026-12-03T09:46:57  has stopped 1 running tasks: (task 2027c18d…).
+2026-12-03T09:47:45  has started 1 tasks: (task 7a2d719f…).
+2026-12-03T10:02:43  has stopped 1 running tasks: (task a269f85d…).
+```
+
+![alt text](<tasks lasstest fargate.png>)
+ 
+Förloppet i ordning:
+- **09:45, självläkning:** när CPU låg på 100 % slutade en task svara på ALB:ns health check i tid. ECS startade automatiskt en ersättare, precis som Auto Scaling-gruppen gör för EC2.
+- **09:47, tillbaka till det normala:** lasten var slut och den ursprungliga tasken svarade igen, så ECS stoppade ersättaren.
+- **09:47, utskalning:** Application Auto Scaling ökade till 3 tasks, för sent för det korta testet.
+- **10:02, inskalning:** tillbaka till 2 tasks efter nedkylningstiden.
+ 
+Felsvaren vid 30 samtidiga anrop kom alltså av att tasks var så överbelastade att health checken misslyckades. Det bekräftar att CPU var flaskhalsen.
+ 
+ 
+Ett samtidigt anrop i testet är inte samma sak som en samtidig besökare, eftersom en besökare läser sidan i flera sekunder mellan klicken. Slutsatsen är ändå tydlig: **0,25 vCPU räcker för att köra portalen, men inte för månadsskiftets topp utan sidcache.**
+ 
+**Vad EC2 fortfarande gör i proof of concept-läget.** Med vikten 0/100 får EC2-servrarna ingen trafik, men de kan inte tas bort än:
+ 
+| Det EC2 gör idag | Lösning vid en riktig flytt |
+|---|---|
+| Reserv: tillbaka med en ändring av lyssnarregeln | Behövs tills Fargate har gått stabilt |
+| Nattlig backup via cron | En schemalagd ECS-task (EventBridge) med samma skript och en egen roll som får skriva men inte radera |
+| Larm på CPU, minne och disk via agenten | Larm på `AWS/ECS` `CPUUtilization` och `MemoryUtilization` för tjänsten |
+| Felsökning via bastion | ECS Exec, som redan finns i task-rollen |
+ 
+**Kvar innan en riktig flytt:**
+- **Sidcache** framför WordPress, så att en sidvisning kräver mycket mindre CPU. Lasttesta sedan igen.
+- **Samma salts** från Secrets Manager i task-definitionen, så att inloggningen fungerar oavsett om EC2 eller Fargate svarar.
+- **En EFS access point** med containerns användare, så att uppladdningar fungerar från Fargate.
+- **Backupen och larmen** flyttade från EC2, enligt tabellen ovan.
+ 
+**Kostnad, med testets resultat**, beräknat i AWS Pricing Calculator med samma antaganden som EC2-lösningen (Stockholm, On-Demand, månadsskiftet i 8 dygn och 156 GB trafik ut):
+ 
+| Del | Bara EC2 | Fargate 0,25 vCPU, 0,5 GB | Fargate 0,5 vCPU, 1 GB |
+|---|---|---|---|
+| Webbservrar, bas | 17,11 | 19,82 | 39,63 |
+| Webbservrar, månadsskiftet | 4,50 | 5,21 | 10,42 |
+| Bastion | 8,55 | – (ECS Exec) | – (ECS Exec) |
+| Publika IPv4 | 18,25 (5 st) | 14,60 (4 st) | 14,60 (4 st) |
+| Datatrafik ut, 156 GB | 14,04 | 14,04 | 14,04 |
+| RDS, ALB, EFS, S3, Secrets Manager, CloudWatch, Lambda | 56,15 | 56,15 | 56,15 |
+| **Totalt per månad** | **118,60** | **109,82** | **134,84** |
+| Klarar lasten? | Ja: lasttestet gick till 6 servrar utan fel | Nej, inte utan sidcache | Troligen, men över Nordviks tak |
+ 
+**Länkar till beräkningarna:**
+- Bara EC2: https://calculator.aws/#/estimate?id=7f2c3ef38b1da147e2886044d82b8b97671e4c4d
+- Fargate 0,25 vCPU: https://calculator.aws/#/estimate?id=f82dde95187796da1026dfeb8578a999e732d274
+- Fargate 0,5 vCPU: https://calculator.aws/#/estimate?id=354e5fb2cdbb50661678d27b86509c9689ec0c41
+ 
+Fargate blir inte billigare för samma kapacitet. En t3.micro kostar cirka 0,011 USD i timmen för 2 vCPU som kan bursta, medan Fargate kostar cirka 0,045 USD per tilldelad vCPU och timme. Det Fargate sparar är framför allt tid: inget operativsystem, ingen AMI, ingen agent och ingen bastion.
+
 
 ## Kostnad
 
@@ -1236,12 +1427,13 @@ De största posterna är databasen med Multi-AZ, webbservrarna med trafiken, ALB
 
 ## IAM i en komplex lösning med flera roller
 
-Lösningen har tre tjänsteroller, två grupper för människor och tre egna policyer, som var och en ger exakt det som behövs:
+Lösningen har tre tjänsteroller i grundmiljön och två till i proof of concept för Fargate, två grupper för människor och tre egna policyer, som var och en ger exakt det som behövs:
 
 - **Webbservrarna** får läsa tre namngivna hemligheter, skriva och läsa två prefix i en bucket, och har ett uttryckligt nej till radering och till att ändra bucketens livscykel, versionshantering och policy.
 - **Flow logs** får bara skriva till sin egen log group, och tillitspolicyn kräver att anropet kommer från det egna kontot (`aws:SourceAccount`).
 - **Sajtkollen i Lambda** får bara skicka mätvärden till sitt eget namespace, med ett villkor på `cloudwatch:namespace`.
 - **IT-drift** och **konsulten** delar MFA-kravet och regionspärren, men konsulten har dessutom en Deny för data och hemligheter som gäller även om någon senare lägger till mer.
+- **Fargate** har två roller med olika ansvar: en **execution role**, där ECS får hämta avbilden, skriva loggar och läsa *bara* databasens hemlighet, och en **task role**, där containern bara får ECS Exec, eftersom WordPress inte anropar några AWS-tjänster. Båda kräver att anropet kommer från det egna kontot (`aws:SourceAccount`).
 
 Behörigheterna är bevisade med `simulate-principal-policy` och i praktiken: en riktig inloggning som konsulten och ett raderingsförsök från webbservrarna (se Delmoment 2).
 
@@ -1282,7 +1474,7 @@ Se tabellen i Delmoment 3. Varje lager skyddar även om ett annat fallerar. Om e
 
 - Prenumerationen på larmen måste bekräftas efter varje ny byggning.
 - Larmet `nordvik-backup` står i ALARM från bygget tills första backupen är gjord. `backup-nu.sh` löser det direkt.
-- Access-loggen visar lastbalanserarens IP-adress och inte hyresgästens, eftersom Apache inte loggar `X-Forwarded-For`.
+- Access-loggen på EC2 visar lastbalanserarens IP-adress och inte hyresgästens, eftersom Apache inte loggar `X-Forwarded-For`. I Fargate-containern är det redan löst, eftersom WordPress-avbildens Apache-konfiguration läser headern (se Delmoment 8).
 - Filspegeln i S3 behåller filer som raderats i portalen, eftersom servrarna inte får radera. Det är säkrare men kräver att IT-drift städar ibland.
 - Vid en zonförlust mitt i månadsskiftet tar det cirka 5 minuter innan ersättningsservrarna är igång i den andra zonen.
 
@@ -2646,6 +2838,12 @@ Outputs:
   TargetGroupFullName:
     Value: !GetAtt TargetGroup.TargetGroupFullName
     Export: { Name: !Sub "${Prefix}-TargetGroupFullName" }
+  ListenerArn:                                # for nordvik-fargate: viktad routing pa samma ALB
+    Value: !Ref Listener
+    Export: { Name: !Sub "${Prefix}-ListenerArn" }
+  TargetGroupArn:
+    Value: !Ref TargetGroup
+    Export: { Name: !Sub "${Prefix}-TargetGroupArn" }
 ```
 
 *nordvik-overvakning.yaml*
@@ -3215,7 +3413,7 @@ echo "  3. Samla bevisen:               bash V49/verifiera.sh"
 *riv-allt.sh*
 ```bash
 #!/bin/bash
-# riv-allt.sh - River miljon i omvand ordning: overvakning -> skala -> webb -> data -> natverk
+# riv-allt.sh - River miljon i omvand ordning: (fargate) -> overvakning -> skala -> webb -> data -> natverk
 # En stack kan inte tas bort sa lange en annan stack importerar dess exports.
 # Konto- och backupstacken rivs INTE: anvandarna, budgeten och backuperna finns kvar.
 # Skriptet kontrollerar forst att det finns en databasbackup fran det senaste dygnet.
@@ -3245,6 +3443,10 @@ riv () {
     && echo "Borttagen: $PREFIX-$1" || { echo "FEL: kunde inte ta bort $PREFIX-$1"; exit 1; }
 }
 
+# Fargate-stacken (proof of concept) finns bara om den har byggts
+if aws cloudformation describe-stacks --stack-name "$PREFIX-fargate" --region "$REGION" >/dev/null 2>&1; then
+  riv fargate
+fi
 riv overvakning
 riv skala
 riv webb
@@ -3306,6 +3508,389 @@ else
   echo "Avbruten, inget andrades."
 fi
 ```
+
+*nordvik-fargate.yaml*
+```yaml
+AWSTemplateFormatVersion: "2010-09-09"
+Description: >
+  Nordvik Fastigheter AB - proof of concept for steg 2 i cloud native-strategin.
+  WordPress som container pa ECS Fargate, med samma RDS, EFS och hemligheter som
+  EC2-servrarna och bakom samma ALB. En viktad lyssnarregel delar trafiken mellan
+  EC2 och Fargate, som i flyttplanen (90/10 -> 50/50 -> 0/100). Byggs efter de
+  andra stackarna och rivs forst. Grundlosningen andras inte.
+
+Parameters:
+  Prefix:
+    Type: String
+    Default: nordvik
+  Image:
+    Type: String
+    Default: public.ecr.aws/docker/library/wordpress:php8.3-apache
+    Description: Officiella WordPress-avbilden via ECR Public (ingen grans for anonyma nedladdningar som pa Docker Hub)
+  TaskCpu:
+    Type: String
+    Default: "256"
+    AllowedValues: ["256", "512"]
+    Description: 256 = 0,25 vCPU, storleken som rekommendationen i Delmoment 8 bygger pa
+  TaskMemory:
+    Type: String
+    Default: "512"
+    AllowedValues: ["512", "1024"]
+  DesiredCount:
+    Type: Number
+    Default: 2
+    Description: En task per zon
+  MaxCount:
+    Type: Number
+    Default: 6
+  Ec2Weight:
+    Type: Number
+    Default: 50
+    MinValue: 0
+    MaxValue: 100
+    Description: Andel trafik till EC2-servrarna
+  FargateWeight:
+    Type: Number
+    Default: 50
+    MinValue: 0
+    MaxValue: 100
+    Description: Andel trafik till Fargate. Flyttplanen - 10, 50, 100
+
+Resources:
+  # ================= Loggar: containern skriver direkt till CloudWatch, ingen agent =================
+  LogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub "/${Prefix}/fargate"
+      RetentionInDays: 30
+
+  # ================= Roller =================
+  # Execution role: det ECS sjalv gor innan containern startar - hamta avbilden,
+  # lasa databasens hemlighet och skriva loggar.
+  ExecutionRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub "${Prefix}-fargate-execution-role"
+      Description: ECS hamtar avbilden, laser databasens hemlighet och skriver loggar
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal: { Service: ecs-tasks.amazonaws.com }
+            Action: sts:AssumeRole
+            Condition:
+              StringEquals: { "aws:SourceAccount": !Ref AWS::AccountId }
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/service-role/AmazonECSTaskExecutionRolePolicy
+      Policies:
+        - PolicyName: LasDatabasensHemlighet
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action: secretsmanager:GetSecretValue
+                Resource: !ImportValue { "Fn::Sub": "${Prefix}-DbSecretArn" }
+
+  # Task role: det appen i containern far gora. WordPress anropar inga AWS-tjanster,
+  # sa rollen ger bara ECS Exec, som ersatter bastion och SSH.
+  TaskRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub "${Prefix}-fargate-task-role"
+      Description: Bara ECS Exec - inloggning i containern via IAM i stallet for SSH
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal: { Service: ecs-tasks.amazonaws.com }
+            Action: sts:AssumeRole
+            Condition:
+              StringEquals: { "aws:SourceAccount": !Ref AWS::AccountId }
+      Policies:
+        - PolicyName: EcsExec
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action:
+                  - ssmmessages:CreateControlChannel
+                  - ssmmessages:CreateDataChannel
+                  - ssmmessages:OpenControlChannel
+                  - ssmmessages:OpenDataChannel
+                Resource: "*"
+
+  # ================= Klustret och containern =================
+  Cluster:
+    Type: AWS::ECS::Cluster
+    Properties:
+      ClusterName: !Sub "${Prefix}-fargate"
+      ClusterSettings:
+        - { Name: containerInsights, Value: disabled }   # kostar extra, matvardena for tjansten racker
+
+  TaskDefinition:
+    Type: AWS::ECS::TaskDefinition
+    Properties:
+      Family: !Sub "${Prefix}-wordpress"
+      RequiresCompatibilities: [FARGATE]
+      NetworkMode: awsvpc
+      Cpu: !Ref TaskCpu
+      Memory: !Ref TaskMemory
+      RuntimePlatform: { OperatingSystemFamily: LINUX, CpuArchitecture: X86_64 }
+      ExecutionRoleArn: !GetAtt ExecutionRole.Arn
+      TaskRoleArn: !GetAtt TaskRole.Arn
+      Volumes:
+        - Name: wp-content                      # samma EFS som EC2-servrarna, med TLS
+          EFSVolumeConfiguration:
+            FilesystemId: !ImportValue { "Fn::Sub": "${Prefix}-EfsId" }
+            TransitEncryption: ENABLED
+            RootDirectory: /
+      ContainerDefinitions:
+        - Name: wordpress
+          Image: !Ref Image
+          Essential: true
+          PortMappings: [{ ContainerPort: 80, Protocol: tcp }]
+          MountPoints:
+            - { SourceVolume: wp-content, ContainerPath: /var/www/html/wp-content }
+          Environment:
+            - Name: WORDPRESS_DB_HOST
+              Value: !ImportValue { "Fn::Sub": "${Prefix}-DbEndpoint" }
+            - Name: WORDPRESS_DB_NAME
+              Value: wordpress
+            - Name: WORDPRESS_CONFIG_EXTRA      # samma installningar som pa EC2, och en header som visar kallan
+              Value: !Sub
+                - |
+                  define( 'MYSQL_CLIENT_FLAGS', MYSQLI_CLIENT_SSL );
+                  define( 'WP_HOME', '${Site}' );
+                  define( 'WP_SITEURL', '${Site}' );
+                  define( 'DISALLOW_FILE_EDIT', true );
+                  if ( ! headers_sent() ) { header( 'X-Nordvik-Kalla: fargate ' . gethostname() ); }
+                - Site: !ImportValue { "Fn::Sub": "${Prefix}-SiteUrl" }
+          Secrets:                              # hamtas av ECS vid start, syns inte i task-definitionen
+            - Name: WORDPRESS_DB_USER
+              ValueFrom: !Sub
+                - "${S}:username::"
+                - S: !ImportValue { "Fn::Sub": "${Prefix}-DbSecretArn" }
+            - Name: WORDPRESS_DB_PASSWORD
+              ValueFrom: !Sub
+                - "${S}:password::"
+                - S: !ImportValue { "Fn::Sub": "${Prefix}-DbSecretArn" }
+          LogConfiguration:
+            LogDriver: awslogs
+            Options:
+              awslogs-group: !Ref LogGroup
+              awslogs-region: !Ref AWS::Region
+              awslogs-stream-prefix: wordpress
+
+  # ================= Lastbalanseraren: ny target group och viktad regel =================
+  FargateTargetGroup:
+    Type: AWS::ElasticLoadBalancingV2::TargetGroup
+    Properties:
+      Name: !Sub "${Prefix}-fargate-tg"
+      VpcId: !ImportValue { "Fn::Sub": "${Prefix}-VpcId" }
+      Protocol: HTTP
+      Port: 80
+      TargetType: ip                            # Fargate-tasks registreras med sin IP, inte som instanser
+      HealthCheckPath: /wp-login.php
+      Matcher: { HttpCode: "200" }
+      HealthCheckIntervalSeconds: 15
+      HealthyThresholdCount: 2
+      UnhealthyThresholdCount: 3
+      TargetGroupAttributes:
+        - { Key: deregistration_delay.timeout_seconds, Value: "30" }
+
+  WeightedRule:
+    Type: AWS::ElasticLoadBalancingV2::ListenerRule
+    Properties:
+      ListenerArn: !ImportValue { "Fn::Sub": "${Prefix}-ListenerArn" }
+      Priority: 10
+      Conditions:
+        - Field: path-pattern
+          PathPatternConfig: { Values: ["/*"] }
+      Actions:
+        - Type: forward
+          ForwardConfig:
+            TargetGroups:
+              - TargetGroupArn: !ImportValue { "Fn::Sub": "${Prefix}-TargetGroupArn" }
+                Weight: !Ref Ec2Weight
+              - TargetGroupArn: !Ref FargateTargetGroup
+                Weight: !Ref FargateWeight
+
+  # ================= Tjansten =================
+  Service:
+    Type: AWS::ECS::Service
+    DependsOn: WeightedRule                     # target groupen maste hora till lyssnaren forst
+    Properties:
+      ServiceName: !Sub "${Prefix}-wordpress"
+      Cluster: !Ref Cluster
+      LaunchType: FARGATE
+      TaskDefinition: !Ref TaskDefinition
+      DesiredCount: !Ref DesiredCount
+      EnableExecuteCommand: true
+      HealthCheckGracePeriodSeconds: 180
+      DeploymentConfiguration:
+        MinimumHealthyPercent: 100
+        MaximumPercent: 200
+        DeploymentCircuitBreaker: { Enable: true, Rollback: true }
+      NetworkConfiguration:
+        AwsvpcConfiguration:
+          AssignPublicIp: ENABLED               # ingen NAT gateway, samma avvagning som for EC2
+          Subnets:
+            - !ImportValue { "Fn::Sub": "${Prefix}-PublicSubnetAId" }
+            - !ImportValue { "Fn::Sub": "${Prefix}-PublicSubnetBId" }
+          SecurityGroups:
+            - !ImportValue { "Fn::Sub": "${Prefix}-WebSgId" }   # samma regler: in fran ALB, ut till databas och EFS
+      LoadBalancers:
+        - ContainerName: wordpress
+          ContainerPort: 80
+          TargetGroupArn: !Ref FargateTargetGroup
+
+  # ================= Skalning: samma princip som for EC2 =================
+  ScalableTarget:
+    Type: AWS::ApplicationAutoScaling::ScalableTarget
+    Properties:
+      ServiceNamespace: ecs
+      ScalableDimension: ecs:service:DesiredCount
+      ResourceId: !Sub "service/${Cluster}/${Service.Name}"
+      MinCapacity: !Ref DesiredCount
+      MaxCapacity: !Ref MaxCount
+      ScheduledActions:                         # manadsskiftet, som Auto Scaling-gruppen
+        - ScheduledActionName: manadsskifte-start
+          Schedule: "cron(0 6 25 * ? *)"
+          Timezone: Europe/Stockholm
+          ScalableTargetAction: { MinCapacity: 4 }
+        - ScheduledActionName: manadsskifte-slut
+          Schedule: "cron(0 1 3 * ? *)"
+          Timezone: Europe/Stockholm
+          ScalableTargetAction: { MinCapacity: !Ref DesiredCount }
+
+  CpuScaling:
+    Type: AWS::ApplicationAutoScaling::ScalingPolicy
+    Properties:
+      PolicyName: !Sub "${Prefix}-fargate-cpu50"
+      PolicyType: TargetTrackingScaling
+      ScalingTargetId: !Ref ScalableTarget
+      TargetTrackingScalingPolicyConfiguration:
+        PredefinedMetricSpecification:
+          PredefinedMetricType: ECSServiceAverageCPUUtilization
+        TargetValue: 50
+        ScaleOutCooldown: 60
+        ScaleInCooldown: 300
+
+Outputs:
+  ClusterName:
+    Value: !Ref Cluster
+  ServiceName:
+    Value: !GetAtt Service.Name
+  FargateTargetGroupArn:
+    Value: !Ref FargateTargetGroup
+  LogGroupName:
+    Value: !Ref LogGroup
+
+```
+
+*testa-fargate.sh*
+```bash
+#!/bin/bash
+# testa-fargate.sh - Bevis for proof of concept: WordPress pa Fargate bakom samma ALB som EC2.
+# Kor i Git Bash efter att nordvik-fargate ar byggd:
+#   bash V49/fargate-poc/testa-fargate.sh          (status och 20 anrop)
+#   bash V49/fargate-poc/testa-fargate.sh 40       (40 anrop)
+# Fargate-svaren har headern X-Nordvik-Kalla. Svar utan headern kommer fran EC2-servrarna.
+
+export MSYS_NO_PATHCONV=1
+export AWS_PAGER=""
+REGION="eu-north-1"
+PREFIX="nordvik"
+N="${1:-20}"
+CLUSTER="$PREFIX-fargate"
+SERVICE="$PREFIX-wordpress"
+URL=$(aws cloudformation describe-stacks --stack-name "$PREFIX-skala" --region "$REGION" \
+  --query "Stacks[0].Outputs[?OutputKey=='SiteUrl'].OutputValue" --output text | tr -d '\r')
+
+echo "=== Tjansten ==="
+aws ecs describe-services --cluster "$CLUSTER" --services "$SERVICE" --region "$REGION" \
+  --query "services[0].{Status:status,Startlage:launchType,Onskat:desiredCount,Kor:runningCount,TaskDef:taskDefinition}" --output table
+
+echo "=== Tasks, en per zon ==="
+TASKS=$(aws ecs list-tasks --cluster "$CLUSTER" --service-name "$SERVICE" --region "$REGION" --query "taskArns" --output text | tr -d '\r')
+[ -n "$TASKS" ] && aws ecs describe-tasks --cluster "$CLUSTER" --tasks $TASKS --region "$REGION" \
+  --query "tasks[].[taskArn,availabilityZone,lastStatus,healthStatus,cpu,memory]" --output table | sed 's#arn:aws:ecs:[^/]*/[^/]*/##'
+
+echo "=== Storlek och roller i task-definitionen ==="
+aws ecs describe-task-definition --task-definition "$PREFIX-wordpress" --region "$REGION" \
+  --query "taskDefinition.{CPU:cpu,Minne:memory,Avbild:containerDefinitions[0].image,ExecutionRole:executionRoleArn,TaskRole:taskRoleArn,Hemligheter:join(', ',containerDefinitions[0].secrets[].name)}" --output table
+
+echo "=== Mal i Fargates target group ==="
+TG=$(aws elbv2 describe-target-groups --names "$PREFIX-fargate-tg" --region "$REGION" --query "TargetGroups[0].TargetGroupArn" --output text | tr -d '\r')
+aws elbv2 describe-target-health --target-group-arn "$TG" --region "$REGION" \
+  --query "TargetHealthDescriptions[].[Target.Id,Target.AvailabilityZone,TargetHealth.State]" --output table
+
+echo "=== Viktad regel i lyssnaren ==="
+LISTENER=$(aws cloudformation list-exports --region "$REGION" --query "Exports[?Name=='$PREFIX-ListenerArn'].Value" --output text | tr -d '\r')
+aws elbv2 describe-rules --listener-arn "$LISTENER" --region "$REGION" \
+  --query "Rules[?Priority=='10'].Actions[0].ForwardConfig.TargetGroups[].[TargetGroupArn,Weight]" --output table | sed 's#arn:aws:elasticloadbalancing:[^/]*/##'
+
+echo "=== $N anrop till $URL/wp-login.php ==="
+F=0; E=0
+for i in $(seq 1 "$N"); do
+  SVAR=$(curl -s -m 10 -o /dev/null -D - "$URL/wp-login.php")
+  KOD=$(echo "$SVAR" | head -1 | awk '{print $2}')
+  KALLA=$(echo "$SVAR" | grep -i '^X-Nordvik-Kalla:' | cut -d' ' -f2- | tr -d '\r')
+  if [ -n "$KALLA" ]; then F=$((F+1)); echo "  $KOD  $KALLA"; else E=$((E+1)); echo "  $KOD  ec2"; fi
+done
+echo "Fargate: $F   EC2: $E   av $N"
+
+echo "=== Containerns senaste loggrader ==="
+aws logs tail "/$PREFIX/fargate" --region "$REGION" --since 30m --format short 2>/dev/null | grep -v "ELB-HealthChecker" | tail -8
+```
+
+*lasttest-fargate.sh*
+```bash
+#!/bin/bash
+# lasttest-fargate.sh - Hur mycket klarar en Fargate-task pa 0,25 vCPU?
+# Skickar HTTP-anrop i tre steg (5, 15 och 30 samtidiga) fran en EC2-server mot ALB:n.
+# Kor med vikten 0/100, sa att all trafik gar till Fargate:
+#   bash V49/fargate-poc/lasttest-fargate.sh          (60 s per steg)
+#   bash V49/fargate-poc/lasttest-fargate.sh 120      (120 s per steg)
+# Resultat: anrop per sekund och svarstid per steg, Fargates CPU och om tjansten skalade ut.
+
+DIR="$(cd "$(dirname "$0")" && pwd)"
+export AWS_PAGER=""
+REGION="eu-north-1"
+PREFIX="nordvik"
+SEK="${1:-60}"
+URL=$(aws cloudformation describe-stacks --stack-name "$PREFIX-skala" --region "$REGION" \
+  --query "Stacks[0].Outputs[?OutputKey=='SiteUrl'].OutputValue" --output text | tr -d '\r')
+FORST=$(aws ec2 describe-instances --region "$REGION" \
+  --filters "Name=tag:Name,Values=$PREFIX-web" "Name=instance-state-name,Values=running" \
+  --query "sort_by(Reservations[].Instances[],&InstanceId)[0].PrivateIpAddress" --output text | tr -d '\r')
+START=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+echo "Start $(date +%H:%M:%S). Last fran $FORST mot $URL/ i 3 steg a $SEK s"
+
+bash "$DIR/../anslut.sh" alla "[ \"\$(hostname -I | awk '{print \$1}')\" = \"$FORST\" ] || exit 0
+  sudo dnf install -y -q httpd-tools >/dev/null 2>&1
+  for C in 5 15 30; do
+    echo \"--- \$C samtidiga, \$(date +%H:%M:%S)\"
+    ab -q -c \$C -t $SEK -s 30 \"$URL/\" 2>&1 | grep -E 'Complete requests|Failed requests|Non-2xx|Requests per second|Time per request:.*\\(mean\\)|  95%'
+  done"
+
+echo ""
+echo "=== Fargates CPU per minut under testet (procent av 0,25 vCPU) ==="
+aws cloudwatch get-metric-statistics --region "$REGION" --namespace AWS/ECS --metric-name CPUUtilization \
+  --dimensions Name=ClusterName,Value="$PREFIX-fargate" Name=ServiceName,Value="$PREFIX-wordpress" \
+  --start-time "$START" --end-time "$(date -u +%Y-%m-%dT%H:%M:%SZ)" --period 60 --statistics Average Maximum \
+  --query "sort_by(Datapoints,&Timestamp)[].[Timestamp,Average,Maximum]" --output table
+
+echo "=== Skalningsaktiviteter for Fargate-tjansten ==="
+aws application-autoscaling describe-scaling-activities --service-namespace ecs --region "$REGION" \
+  --resource-id "service/$PREFIX-fargate/$PREFIX-wordpress" --max-items 6 \
+  --query "ScalingActivities[].[StartTime,StatusCode,Description]" --output table
+
+echo "=== Tasks nu ==="
+aws ecs describe-services --cluster "$PREFIX-fargate" --services "$PREFIX-wordpress" --region "$REGION" \
+  --query "services[0].{Onskat:desiredCount,Kor:runningCount}" --output table
+```
+
 
 *verifiera.sh*
 ```bash

@@ -326,3 +326,9 @@ Outputs:
   TargetGroupFullName:
     Value: !GetAtt TargetGroup.TargetGroupFullName
     Export: { Name: !Sub "${Prefix}-TargetGroupFullName" }
+  ListenerArn:                                # for nordvik-fargate: viktad routing pa samma ALB
+    Value: !Ref Listener
+    Export: { Name: !Sub "${Prefix}-ListenerArn" }
+  TargetGroupArn:
+    Value: !Ref TargetGroup
+    Export: { Name: !Sub "${Prefix}-TargetGroupArn" }
