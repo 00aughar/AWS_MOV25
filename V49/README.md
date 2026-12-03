@@ -42,6 +42,8 @@ Nordvik Fastigheter AB vill driftsätta en hyresgästportal byggd på WordPress.
 | **EC2 Auto Scaling** | Håller rätt antal friska servrar, ersätter sjuka och skalar efter mätvärden eller schema | 2–6 servrar i två zoner, target tracking och månadsskiftets schema |
 | **Elastic Load Balancing (ALB)** | Lastbalanserare på lager 7 som fördelar HTTP-trafik och skickar den bara till friska servrar | Portalens enda ingång från internet |
 | **AWS Lambda** | Kod som körs vid en händelse, utan server. Man betalar per anrop. | Sajtkollen som frågar portalen utifrån var femte minut |
+| **Amazon ECS med Fargate** | Tjänst för att köra containrar. Med Fargate sköter AWS servrarna under containrarna, och man betalar per sekund för den CPU och det minne som tilldelas varje task. | WordPress som container i proof of concept för steg 2 i strategin: två tasks bakom samma ALB, med viktad routing mot EC2 (Delmoment 8) |
+| **Application Auto Scaling** | Skalar andra tjänster än EC2 efter mätvärden eller schema, till exempel antalet tasks i en ECS-tjänst | Fargate-tjänsten skalar på samma sätt som EC2-gruppen: 2–6 tasks, CPU 50 % och schemat för månadsskiftet |
 
 ### Network
 
@@ -75,7 +77,7 @@ Nordvik Fastigheter AB vill driftsätta en hyresgästportal byggd på WordPress.
 | **Betalning** | Per sekund medan servern är igång | Per sekund för tilldelad CPU och minne (Fargate) | Per anrop och körtid |
 | **AWS-tjänst** | EC2 | ECS med Fargate, ECR | Lambda |
 | **Passar** | Befintliga appar som behöver full kontroll | Appar som körs hela tiden och ska skala snabbt | Korta jobb som körs vid en händelse |
-| **Hos Nordvik** | Webbservrarna idag | Nästa steg för webbservrarna | Sajtkollen redan idag |
+| **Hos Nordvik** | Webbservrarna idag | Nästa steg för webbservrarna, provat i proof of concept | Sajtkollen redan idag |
 
 Nivåerna är en skala av ansvar: ju längre till höger, desto mer sköter AWS och desto mindre kontroll har man. WordPress körs hela dagen och är en befintlig PHP-app, så det passar som VM eller container. Sajtkollen körs i under en sekund var femte minut, och för den skulle en server som står och väntar vara slöseri.
 
@@ -1442,6 +1444,8 @@ Behörigheterna är bevisade med `simulate-principal-policy` och i praktiken: en
 Allt i miljön skapas av de sju stackarna: nätverk, säkerhet, databas, lagring, servrar, skalning, backup, IAM, larm, dashboard, loggfrågor, sajtkoll och budget. Det enda manuella steget är att bekräfta prenumerationen i mailet. `riv-allt.sh` och `bygg-allt.sh` återskapar miljön från repot, och backuperna och kontots behörigheter finns kvar mellan gångerna.
 
 Hela miljön byggdes från repot med bygg-allt.sh den 30/11. Under bygget nekade kontots Free plan 30 dagars RDS-backup, och det löstes med parametern Environment=free i stället för med en ändring i konsolen, så att lösningen fortfarande är helt kod. Samma kväll revs miljön med riv-allt.sh. Den 2/12 byggdes den upp igen från repot och återställdes från backupen i S3, med testinlägget och bilden tillbaka (se Delmoment 4). Det är hela kedjan: riva, återskapa från repot och återställa data.
+
+Den slutliga versionen klonades från GitHub den 3/12 och byggdes i en tom mapp med `bygg-allt.sh`, utan ändringar: alla sju mallar validerades, sex stackar skapades i eu-north-1 med 33 exports mellan sig, båda servrarna blev healthy och Fargate-stacken byggdes från `V49/fargate-poc` med två healthy tasks. Därefter revs allt med `riv-allt.sh`, med Fargate-stacken först.
 
 ## Defense in depth i väsentliga delar
 
