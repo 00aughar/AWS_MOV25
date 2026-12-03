@@ -1,0 +1,179 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: >
+  Nordvik Fastigheter AB - datastacken. RDS MariaDB i de privata subnaten med
+  losenordet i Secrets Manager, och EFS for de uppladdade filerna. Data ligger
+  utanfor servrarna och finns kvar nar Auto Scaling-gruppen byter ut dem.
+
+Parameters:
+  Prefix:
+    Type: String
+    Default: nordvik
+  Environment:
+    Type: String
+    Default: prod
+    AllowedValues: [test, free, prod]
+    Description: >
+      prod = Nordviks drift, Multi-AZ och 30 dagars automatisk RDS-backup.
+      free = Multi-AZ och 1 dag, for konton med Free plan (30 dagar finns i S3).
+      test = Single-AZ och 1 dag.
+  DbInstanceClass:
+    Type: String
+    Default: db.t4g.micro
+    AllowedValues: [db.t3.micro, db.t4g.micro, db.t4g.small]
+  DbStorageGb:
+    Type: Number
+    Default: 20
+    MinValue: 20
+    MaxValue: 100
+    Description: 2 GB idag och 100 MB per manad, 20 GB racker i flera ar
+  DbMaxStorageGb:
+    Type: Number
+    Default: 50
+    Description: Lagringen vaxer automatiskt upp till detta tak
+
+Conditions:
+  IsProd: !Equals [!Ref Environment, prod]
+  IsMultiAz: !Not [!Equals [!Ref Environment, test]]
+
+Resources:
+  # ================= Hemligheter, genererade av AWS och aldrig i koden =================
+  DbSecret:
+    Type: AWS::SecretsManager::Secret
+    Properties:
+      Name: !Sub "${Prefix}-db-secret"
+      Description: Inloggning till portalens databas
+      GenerateSecretString:
+        SecretStringTemplate: '{"username": "nordvikdb"}'
+        GenerateStringKey: password
+        PasswordLength: 24
+        ExcludePunctuation: true
+  WpSaltSecret:
+    Type: AWS::SecretsManager::Secret
+    Properties:
+      Name: !Sub "${Prefix}-wp-salt"
+      Description: Gemensam grund for WordPress salts, samma inloggning oavsett server
+      GenerateSecretString:
+        PasswordLength: 64
+        ExcludePunctuation: true
+  WpAdminSecret:
+    Type: AWS::SecretsManager::Secret
+    Properties:
+      Name: !Sub "${Prefix}-wp-admin"
+      Description: Portalens WordPress-administrator, skapas av forsta servern
+      GenerateSecretString:
+        SecretStringTemplate: '{"username": "nordvikadmin"}'
+        GenerateStringKey: password
+        PasswordLength: 20
+        ExcludePunctuation: true
+
+  # ================= Databasen =================
+  DbSubnetGroup:
+    Type: AWS::RDS::DBSubnetGroup
+    Properties:
+      DBSubnetGroupName: !Sub "${Prefix}-db-subnets"
+      DBSubnetGroupDescription: Bara de privata subnaten, en i varje zon
+      SubnetIds:
+        - !ImportValue { "Fn::Sub": "${Prefix}-PrivateSubnetAId" }
+        - !ImportValue { "Fn::Sub": "${Prefix}-PrivateSubnetBId" }
+
+  # Tvingar krypterade anslutningar fran webbservrarna
+  DbParameterGroup:
+    Type: AWS::RDS::DBParameterGroup
+    Properties:
+      Family: mariadb10.11
+      Description: Nordvik - kraver TLS till databasen
+      Parameters:
+        require_secure_transport: "ON"
+
+  Database:
+    Type: AWS::RDS::DBInstance
+    DeletionPolicy: Delete                    # labbmiljo, backuperna ligger i S3. I drift: Snapshot
+    UpdateReplacePolicy: Delete
+    Properties:
+      DBInstanceIdentifier: !Sub "${Prefix}-db"
+      Engine: mariadb
+      EngineVersion: "10.11"
+      DBInstanceClass: !Ref DbInstanceClass
+      DBParameterGroupName: !Ref DbParameterGroup
+      AllocatedStorage: !Ref DbStorageGb
+      MaxAllocatedStorage: !Ref DbMaxStorageGb
+      StorageType: gp3
+      StorageEncrypted: true
+      MultiAZ: !If [IsMultiAz, true, false]   # en standby i den andra zonen tar over om en zon faller
+      PubliclyAccessible: false               # ingen publik adress, aldrig natbar fran internet
+      DBName: wordpress
+      MasterUsername: !Sub "{{resolve:secretsmanager:${DbSecret}:SecretString:username}}"
+      MasterUserPassword: !Sub "{{resolve:secretsmanager:${DbSecret}:SecretString:password}}"
+      DBSubnetGroupName: !Ref DbSubnetGroup
+      VPCSecurityGroups:
+        - !ImportValue { "Fn::Sub": "${Prefix}-DbSgId" }
+      BackupRetentionPeriod: !If [IsProd, 30, 1]   # Free plan tillater 1 dag, 30 dagar ligger i S3
+      PreferredBackupWindow: "01:00-01:30"    # UTC, fore den egna dumpen till S3
+      PreferredMaintenanceWindow: "sun:02:00-sun:02:30"
+      AutoMinorVersionUpgrade: true
+      CopyTagsToSnapshot: true
+      DeletionProtection: false
+      Tags: [{ Key: Name, Value: !Sub "${Prefix}-db" }]
+
+  # ================= Delad lagring for uppladdade filer =================
+  FileSystem:
+    Type: AWS::EFS::FileSystem
+    Properties:
+      Encrypted: true
+      PerformanceMode: generalPurpose
+      ThroughputMode: elastic
+      LifecyclePolicies:                      # gamla dokument flyttas till billigare lagring
+        - TransitionToIA: AFTER_30_DAYS
+        - TransitionToPrimaryStorageClass: AFTER_1_ACCESS
+      FileSystemPolicy:                       # bara krypterade NFS-anslutningar
+        Version: "2012-10-17"
+        Statement:
+          - Sid: MonteraViaMountTarget
+            Effect: Allow
+            Principal: { AWS: "*" }
+            Action:
+              - elasticfilesystem:ClientMount
+              - elasticfilesystem:ClientWrite
+              - elasticfilesystem:ClientRootAccess
+            Condition:
+              Bool: { "elasticfilesystem:AccessedViaMountTarget": "true" }
+          - Sid: BaraTls
+            Effect: Deny
+            Principal: { AWS: "*" }
+            Action: "*"
+            Condition:
+              Bool: { "aws:SecureTransport": "false" }
+      FileSystemTags: [{ Key: Name, Value: !Sub "${Prefix}-efs" }]
+
+  MountTargetA:
+    Type: AWS::EFS::MountTarget
+    Properties:
+      FileSystemId: !Ref FileSystem
+      SubnetId: !ImportValue { "Fn::Sub": "${Prefix}-PrivateSubnetAId" }
+      SecurityGroups: [!ImportValue { "Fn::Sub": "${Prefix}-EfsSgId" }]
+  MountTargetB:
+    Type: AWS::EFS::MountTarget
+    Properties:
+      FileSystemId: !Ref FileSystem
+      SubnetId: !ImportValue { "Fn::Sub": "${Prefix}-PrivateSubnetBId" }
+      SecurityGroups: [!ImportValue { "Fn::Sub": "${Prefix}-EfsSgId" }]
+
+Outputs:
+  DbEndpoint:
+    Value: !GetAtt Database.Endpoint.Address
+    Export: { Name: !Sub "${Prefix}-DbEndpoint" }
+  DbInstanceId:
+    Value: !Ref Database
+    Export: { Name: !Sub "${Prefix}-DbInstanceId" }
+  DbSecretArn:
+    Value: !Ref DbSecret
+    Export: { Name: !Sub "${Prefix}-DbSecretArn" }
+  WpSaltSecretArn:
+    Value: !Ref WpSaltSecret
+    Export: { Name: !Sub "${Prefix}-WpSaltSecretArn" }
+  WpAdminSecretArn:
+    Value: !Ref WpAdminSecret
+    Export: { Name: !Sub "${Prefix}-WpAdminSecretArn" }
+  EfsId:
+    Value: !Ref FileSystem
+    Export: { Name: !Sub "${Prefix}-EfsId" }

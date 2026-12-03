@@ -468,7 +468,7 @@ Tabellen visar två saker:
 |  nordvik-web-sg|  False |  tcp |  80   |  80   |  nordvik-alb-sg |  HTTP bara fran ALB              |
 |  nordvik-bastion-sg|  True  |  tcp |  443  |  443  |  0.0.0.0/0            |  Sakerhetsuppdateringar          |
 |  nordvik-bastion-sg|  True  |  tcp |  22   |  22   |  nordvik-web-sg |  SSH vidare till webbservrarna   |
-|  nordvik-bastion-sg|  False |  tcp |  22   |  22   |  188.151.7.204/32     |  SSH fran admin                  |
+|  nordvik-bastion-sg|  False |  tcp |  22   |  22   |  <min-ip>/32     |  SSH fran admin                  |
 |  nordvik-db-sg|  False |  tcp |  3306 |  3306 |  nordvik-web-sg |  MySQL bara fran web-sg          |
 |  nordvik-db-sg|  True  |  -1  |  -1   |  -1   |  127.0.0.1/32         |  Ingen utgaende trafik           |
 |  nordvik-efs-sg|  False |  tcp |  2049 |  2049 |  nordvik-web-sg |  NFS bara fran web-sg            |
@@ -483,7 +483,7 @@ Tabellen visar två saker:
 |  True |  100 |  allow |  6 |  0.0.0.0/0         |  80   |  80     |
 |  False|  100 |  allow |  6 |  0.0.0.0/0         |  80   |  80     |
 |  True |  110 |  allow |  6 |  0.0.0.0/0         |  443  |  443    |
-|  False|  110 |  allow |  6 |  188.151.7.204/32  |  22   |  22     |
+|  False|  110 |  allow |  6 |  <min-ip>/32       |  22   |  22     |
 |  True |  120 |  allow |  6 |  0.0.0.0/0         |  1024 |  65535  |
 |  False|  120 |  allow |  6 |  10.20.1.0/24      |  22   |  22     |
 |  True |  130 |  allow |  6 |  10.20.11.0/24     |  3306 |  3306   |
@@ -739,7 +739,7 @@ Exports mellan stackarna: 31
 |               DescribeStacks               |
 +-----------------------+--------------------+
 |  PublicACidr          |  10.20.1.0/24      |
-|  AdminCidr            |  188.151.7.204/32  |
+|  AdminCidr            |  <min-ip>/32       |
 |  VpcCidr              |  10.20.0.0/16      |
 |  PrivateBCidr         |  10.20.12.0/24     |
 |  PublicBCidr          |  10.20.2.0/24      |
