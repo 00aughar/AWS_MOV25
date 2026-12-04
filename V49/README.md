@@ -4,7 +4,7 @@
 
 **August Hartwig**
 **MOV25**
-**x/x**
+**4/12**
 
 Nordvik Fastigheter AB vill driftsätta en hyresgästportal byggd på WordPress. Portalen ska vara skalbar, robust och säker, byggas som kod och övervakas centralt, och driften får kosta högst 120 USD i månaden. Lösningen bygger på kursens tekniker, men designen utgår från Nordviks underlag: trafiken och månadsskiftets topp styr skalningen, kravet på att en zon får falla bort styr databasen, behörighetskraven styr IAM och budgeten styr flera avvägningar.
 
@@ -696,7 +696,7 @@ Testinlägget från 30/11 och dess bild finns tillbaka i en helt ny miljö. Back
 
 ## Delmoment 5, IaC
 
-Lösningen består av sju CloudFormation-stackar i `V49`, versionshanterade i GitHub:
+Grundlösningen består av sju CloudFormation-stackar: sex i eu-north-1 och kontostacken i us-east-1. Till det kommer `nordvik-fargate`, en fristående PoC-stack i `V49/fargate-poc` som inte behövs för att lösningen ska fungera (se Delmoment 8). Allt ligger i V49 och versionshanteras i GitHub:
 
 | Stack | Innehåll | Rivs med riv-allt.sh |
 |---|---|---|
@@ -987,7 +987,7 @@ Testet belastade bara de två ursprungliga servrarna, eftersom `yes` körs lokal
 
 ## Delmoment 7, Central monitorering
 
-**CloudWatch-agenten** installeras av user data på varje server. Konfigurationen ligger i Parameter Store (`AmazonCloudWatch-nordvik`) och samlar minne och disk per grupp, och fem loggar:
+**CloudWatch-agenten** installeras av user data på varje server. Konfigurationen ligger i Parameter Store (`AmazonCloudWatch-nordvik`) och samlar minne och disk per grupp och skickar fem loggar från servrarna. Tillsammans med flow logs och sajtkollen finns sju log groups:
 
 | Log group | Innehåll |
 |---|---|
@@ -1090,8 +1090,11 @@ Varje larm har en beskrivning som säger vad mottagaren ska göra.
 |  ACTUAL     |  GREATER_THAN  |  80.0  |  None |
 |  FORECASTED |  GREATER_THAN  |  100.0 |  None |
 +-------------+----------------+--------+-------+
+```
+
 Utdata från `bash V49/testa-larm.sh`:
 
+```
 nordvik-cpu-hog ar satt till ALARM. Ett mail fran 'Nordvik driftlarm' kommer inom nagon minut.
 ------------------------------------------------------------------------------------
 |                               DescribeAlarmHistory                               |
@@ -1208,6 +1211,8 @@ Bort: webbservrar 15,77 + EBS 1,34 + månadsskiftet 4,50 + bastion 8,55 + en IPv
 **Rekommendation:** flytta webbservrarna till Fargate, eftersom det tar bort serverunderhållet, som är Nordviks uttalade mål. Gör det i två steg. Lasttestet i proof of concept-avsnittet nedan visade att 0,25 vCPU per task inte räcker för månadsskiftets topp utan sidcache. Därför läggs först en sidcache in framför WordPress och testas igen. Om små tasks då räcker blir kostnaden cirka 110 USD och ryms i budgeten. Om de inte räcker krävs 0,5 vCPU och cirka 135 USD, och då är det ett beslut för Nordvik om minskat underhåll är värt en högre budget.
 
 ### Proof of concept: steg 2 genomfört i liten skala
+
+![alt text](arkitektur-fargate-poc.png)
  
 För att pröva rekommendationen i praktiken byggdes steg 2 som en egen stack, `nordvik-fargate.yaml`, ovanpå den befintliga miljön den 3/12. Grundlösningen ändrades inte, förutom att skalstacken nu exporterar lyssnaren och target groupen. Testet kördes från en separat testmapp, V49-fargate, för att inte påverka grundlösningen. Filerna ligger nu i V49/fargate-poc, med en README som visar hur de körs.
  
@@ -1441,11 +1446,11 @@ Behörigheterna är bevisade med `simulate-principal-policy` och i praktiken: en
 
 ## Huvudsakligen IaC, parametriserad och återskapbar
 
-Allt i miljön skapas av de sju stackarna: nätverk, säkerhet, databas, lagring, servrar, skalning, backup, IAM, larm, dashboard, loggfrågor, sajtkoll och budget. Det enda manuella steget är att bekräfta prenumerationen i mailet. `riv-allt.sh` och `bygg-allt.sh` återskapar miljön från repot, och backuperna och kontots behörigheter finns kvar mellan gångerna.
+Allt i miljön skapas av grundlösningens sju stackar (sex i eu-north-1 och kontostacken i us-east-1): nätverk, säkerhet, databas, lagring, servrar, skalning, backup, IAM, larm, dashboard, loggfrågor, sajtkoll och budget. Det enda manuella steget är att bekräfta prenumerationen i mailet. `riv-allt.sh` och `bygg-allt.sh` återskapar miljön från repot, och backuperna och kontots behörigheter finns kvar mellan gångerna.
 
 Hela miljön byggdes från repot med bygg-allt.sh den 30/11. Under bygget nekade kontots Free plan 30 dagars RDS-backup, och det löstes med parametern Environment=free i stället för med en ändring i konsolen, så att lösningen fortfarande är helt kod. Samma kväll revs miljön med riv-allt.sh. Den 2/12 byggdes den upp igen från repot och återställdes från backupen i S3, med testinlägget och bilden tillbaka (se Delmoment 4). Det är hela kedjan: riva, återskapa från repot och återställa data.
 
-Den slutliga versionen klonades från GitHub den 3/12 och byggdes i en tom mapp med `bygg-allt.sh`, utan ändringar: alla sju mallar validerades, sex stackar skapades i eu-north-1 med 33 exports mellan sig, båda servrarna blev healthy och Fargate-stacken byggdes från `V49/fargate-poc` med två healthy tasks. Därefter revs allt med `riv-allt.sh`, med Fargate-stacken först.
+Den slutliga versionen klonades från GitHub den 3/12 och byggdes i en tom mapp med `bygg-allt.sh`, utan ändringar: alla sju mallar validerades, sex stackar skapades i eu-north-1 med 33 exports mellan sig (31 i bygget 30/11 och två nya från skalstacken för Fargate, `ListenerArn` och `TargetGroupArn`), båda servrarna blev healthy och Fargate-stacken byggdes från `V49/fargate-poc` med två healthy tasks. Därefter revs allt med `riv-allt.sh`, med Fargate-stacken först.
 
 ## Defense in depth i väsentliga delar
 
@@ -4285,7 +4290,7 @@ esac
 ```
 
 *aterstall.sh*
-```
+```bash
 #!/bin/bash
 # aterstall.sh - Aterstaller portalen fran backupen i S3 till en nybyggd miljo.
 # Visar att backuperna gar att anvanda: databasen och de uppladdade filerna kommer tillbaka.
@@ -4366,7 +4371,7 @@ echo "Klart. Oppna $SITE i webblasaren, inlagget och bilden ska synas igen."
 ```
 
 *testa-radera.sh*
-```
+```bash
 #!/bin/bash
 # testa-radera.sh - Visar i praktiken att webbservrarna inte kan radera backuper.
 # Kor i Git Bash:  bash V49/testa-radera.sh
